@@ -2,6 +2,7 @@
 name = "clusterd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "clusterd"
@@ -9,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 clusterd-core = { path = "../clusterd-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 uuid = { version = "1", features = ["v7"] }
 tracing = "0.1"

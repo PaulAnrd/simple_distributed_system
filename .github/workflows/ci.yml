@@ -1,0 +1,47 @@
+# Runs on every push and pull request what doc/architecture.md lists under
+# "Verification", so that a regression cannot be committed unnoticed, and
+# once a week so that a newly published advisory against a dependency is
+# noticed even when nothing was pushed.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  msrv:
+    name: builds with the declared minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.89
+        run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --workspace --all-targets --locked
+
+  audit:
+    name: dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      # Fails on a vulnerability; "unmaintained" notices are printed but do
+      # not fail the job.
+      - run: cargo audit

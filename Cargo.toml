@@ -9,6 +9,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# `File::try_lock`, which guards the data directory, needs 1.89.
+rust-version = "1.89"
 
 [profile.release]
 lto = true

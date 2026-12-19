@@ -1,156 +1,188 @@
-# Testing on real machines (Ubuntu Server VMs)
+# Running clusterd on real machines
 
-The localhost smoke test (`bin/dev-smoke-test.sh`) and the automated
-`cargo test` integration test both prove the logic works, but only this
-proves it works across real, separate hosts: real TCP, real TLS between
-different machines, real `sysinfo` readings on actual Ubuntu — none of
-which a single-machine test can fully stand in for.
+The localhost smoke test (`bin/dev-smoke-test.sh`) and the automated tests
+prove the logic. Only separate machines prove real TCP, real TLS between
+hosts and real resource figures on Linux. This is the procedure, for
+Ubuntu Server machines; it is also simply how to set a cluster up.
 
-## Before you start: building the binary
+## 1. Build the executable
 
-This Mac has no cross-compilation toolchain for Linux set up (confirmed by
-trying: `ring`, the crypto backend, needs a C cross-compiler targeting
-Linux that isn't installed here, and getting one right — matching your
-VMs' exact glibc version — is its own rabbit hole). The reliable path is to
-**build natively on one of your Ubuntu VMs** and copy the resulting single
-binary to the others; that sidesteps cross-compilation version-matching
-entirely since it's compiled in an environment identical to where it runs.
-Once this workflow is proven, cross-compiling from the Mac is a reasonable
-later optimization — not necessary to get started.
+This Mac has no cross-compilation toolchain for Linux (`aws-lc`, the
+crypto library, needs a C cross-compiler targeting Linux, and matching
+the target machines' C library is its own rabbit hole). The reliable path
+is to **build natively on one of the Linux machines** — the one that will
+be the head is the obvious choice.
 
-Pick one VM as your **build machine** (it can also be your head node —
-build machines don't need to be dedicated).
-
-## 1. Get the code onto the build VM
-
-From this Mac:
+Copy the source there, from the repository's root on the Mac:
 
 ```bash
-rsync -avz --exclude target --exclude data --exclude log \
-  /Users/paul/myFiles/PROJECTS/PRIO01_Minimal_Distibuted_System/ \
-  <user>@<build-vm-ip>:~/clusterd/
+rsync -avz --exclude target --exclude data --exclude log --exclude .git \
+  ./ <user>@<head>:~/clusterd-src/
 ```
 
-(Swap in your VM's actual username/IP. If you'd rather push this repo to a
-git remote first and `git clone` on the VM instead, that works too — same
-result.)
-
-## 2. Install Rust and a C toolchain on the build VM
+On that machine, install Rust (1.89 or newer; the `rustc` packaged by
+Ubuntu 24.04 is too old) and build:
 
 ```bash
-ssh <user>@<build-vm-ip>
-sudo apt update && sudo apt install -y build-essential pkg-config
+sudo apt update && sudo apt install -y build-essential   # skip if `gcc --version` works
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
+cd ~/clusterd-src && cargo build --release
 ```
 
-## 3. Build the release binary
+`target/release/clusterd` is the one file everything else needs. Nothing
+has to be built or installed on the other machines.
+
+## 2. Create the cluster
+
+On the head:
 
 ```bash
-cd ~/clusterd
-cargo build --release -p clusterd
-ls -la target/release/clusterd   # this is the one file everything else needs
+~/clusterd-src/target/release/clusterd init
 ```
 
-## 4. Copy the binary to every other VM
+This creates the cluster (its CA and the head's certificate), installs
+clusterd as `~/.local/bin/clusterd`, and starts the head's agent as a
+service that restarts by itself and starts at boot. It needs no root. The
+head is named after the machine and listens on port 7700; `--node-name`
+and `--listen` change that.
 
-From the build VM (or from the Mac, if it can reach the other VMs):
+If the head has a firewall, let the workers in:
 
 ```bash
-for host in <worker-vm-1-ip> <worker-vm-2-ip>; do
-  scp target/release/clusterd <user>@$host:~/clusterd
-done
+sudo ufw allow 7700/tcp
 ```
 
-Each VM now needs just that one file — no Rust toolchain required on
-workers, matching the "single static binary" deployment goal.
+From here on the command is just `clusterd` (log in again if your shell
+does not find it yet: `~/.local/bin` joins the `PATH` at login).
 
-## 5. Set up the head node
+## 3. Add each machine
 
-On whichever VM you want as head (commonly the build VM itself):
+Still on the head, once per machine:
 
 ```bash
-./clusterd --data-dir ~/clusterd-data init \
-  --node-name head-1 \
-  --role head \
-  --listen 0.0.0.0:7700
+clusterd join <user>@<worker-1>
+clusterd join <user>@<worker-2>
 ```
 
-This generates the cluster CA and the head's own certificate, and prints
-next steps. Note the head VM's IP — workers need it.
+`join` works over your own `ssh` — whatever lets you log in to that
+machine works here, and you are asked for a password at most once. It
+copies clusterd there, gives the machine its certificate, starts its agent
+as a service, and waits until the machine shows up:
 
-If `ufw` is active on this VM, allow the port: `sudo ufw allow 7700/tcp`.
+```
+Joining ann@worker-1 to this cluster.
+  ann@worker-1 is a linux x86_64 machine; it will be 'worker-1' and reach this head at 192.168.1.10:7700
+  installed clusterd 0.1.0
+  enrolled as node 01a2...; its certificate is valid until 2027-03-19 and renews by itself
+  The agent is running as a service (clusterd.service), from /home/ann/.local/bin/clusterd.
+  It restarts by itself and starts when this machine boots.
+  Logs: journalctl -t clusterd -f
 
-## 6. Issue a certificate for each worker
+'worker-1' has joined: 2 of 2 machines are up. See `clusterd status`.
+```
 
-Still on the head:
+The machine is named after its host name (`--node-name` to choose), and
+told to reach the head at the address its SSH connection came from
+(`--head-addr HOST:PORT` to choose, for a head with several addresses).
+
+If the machine is of another kind than the head — another processor
+architecture — the head's executable does not run there, and `join` says
+so. Build clusterd on a machine of that kind and pass it:
+`clusterd join <user>@<host> --binary <path>`.
+
+## 4. Look at the cluster
 
 ```bash
-./clusterd --data-dir ~/clusterd-data cert issue --name worker-1 --out ~/worker-1-certs
-./clusterd --data-dir ~/clusterd-data cert issue --name worker-2 --out ~/worker-2-certs
+clusterd status
 ```
 
-Copy each output directory to its worker:
+Every machine should be listed as `up`, with live figures. The `CERT`
+column is the days left on each machine's certificate; it needs no
+attention, every machine renews its own long before it runs out.
+
+## 5. Day to day
+
+- **Logs**, on any machine: `journalctl -t clusterd -f`.
+- **Down detection.** Stop a worker's agent (`systemctl --user stop
+  clusterd` on it), wait about 15 seconds, and `status` shows it `DOWN`.
+  `systemctl --user start clusterd` brings it back.
+- **Remove a machine for good**, on the head: `clusterd node revoke
+  worker-2`. The head refuses it from then on, closes its connection
+  within a few seconds and drops it from `status`. `clusterd node unrevoke`
+  lets it back in.
+- **Repair a machine** whose certificate ran out because it was switched
+  off for more than two months, or that lost its files: `clusterd join`
+  it again. It keeps its identity.
+- **Upgrade.** Build the new version, then on the head `clusterd service
+  install` (run from the new executable) and `clusterd join` each worker
+  again. Machines can be upgraded one at a time; they keep working with
+  each other meanwhile, unless the release notes say the protocol version
+  changed.
+- **Stop running clusterd on a machine**: `clusterd service uninstall`
+  there. Its data stays in `~/.local/share/clusterd`.
+
+## If something goes wrong
+
+`join` and the agents say what is wrong and usually what to do. The common
+cases:
+
+- **`join`: "this head cannot be joined at …: handshake not completed"**,
+  or a worker's log shows "handshake not completed within 10s" — the
+  head's firewall drops the connection. Open the port (step 2); the worker
+  then joins by itself, there is no need to `join` it again.
+- **`join`: "this head cannot be joined at …: Connection refused"** —
+  nothing answers at that address. If the head has several addresses,
+  `join` again with `--head-addr HOST:PORT`.
+- **`join`: "… is a linux aarch64 machine and this head is linux x86_64"**
+  — see `--binary` in step 3.
+- **`join`: the executable "does not run there as expected"**, with a
+  message about `GLIBC` — that machine's C library is older than the one
+  the executable was built with. Build on the oldest machine.
+- **`join`: "no agent could be started on it as a service"** — the machine
+  has no systemd, or none for your user. It is set up all the same; start
+  the agent there yourself with `~/.local/bin/clusterd agent run`.
+- **"will not start at boot until someone logs in"** — the machine does not
+  let you keep services running while logged out. Once, with root:
+  `sudo loginctl enable-linger <user>`.
+- **`status`: "is a worker"** — only the head keeps the pool's status; run
+  it there.
+- **`status`: the agent "is a different version of clusterd"** — the
+  executable was replaced while the agent kept running; `clusterd service
+  install` restarts it.
+- **"head rejected connection: …"** in a worker's log — the head says why:
+  a different protocol version (upgrade that worker: `join` it again), a
+  name it does not accept, or that the machine has been revoked.
+- **"certificate expired"** — the machine was off for too long; `join` it
+  again. Also check its clock: a certificate looks expired, or not valid
+  yet, to a machine whose date is wrong.
+- **A machine keeps disconnecting and the head logs "connected again while
+  its earlier connection was still open"** — two machines run with the
+  same certificate (a cloned disk). `join` one of them again under another
+  name after deleting its `~/.local/share/clusterd`.
+
+## Setting a worker up by hand
+
+`join` is a convenience; everything it does can be done by hand, for a
+machine the head cannot reach over SSH.
+
+On the head:
 
 ```bash
-scp ~/worker-1-certs/* <user>@<worker-vm-1-ip>:~/worker-1-certs/
-scp ~/worker-2-certs/* <user>@<worker-vm-2-ip>:~/worker-2-certs/
+clusterd cert issue --name worker-1 --out ~/worker-1-certs
+scp -r ~/worker-1-certs <user>@<worker-1>:~/
 ```
 
-## 7. Set up each worker
-
-On each worker VM:
+On the worker, with the `clusterd` executable copied there:
 
 ```bash
-./clusterd --data-dir ~/clusterd-data init \
-  --node-name worker-1 \
-  --role worker \
-  --head <head-vm-ip>:7700
-
-cp ~/worker-1-certs/* ~/clusterd-data/
+./clusterd init --role worker --node-name worker-1 --head <head>:7700
+cp ~/worker-1-certs/* ~/.local/share/clusterd/
+./clusterd service install        # or, in the foreground: ./clusterd agent run
 ```
 
-(Use the matching `worker-N` name/cert directory on each machine.)
+Give every machine its own certificate.
 
-## 8. Start the agents
-
-Phase 3 will install these as real systemd services; for now, run them
-under `tmux`/`screen` (or just leave an SSH session open) so they keep
-running after you disconnect:
-
-```bash
-# on each VM (head and every worker):
-RUST_LOG=info ./clusterd --data-dir ~/clusterd-data agent run
-```
-
-## 9. Check the pool from the head
-
-In a separate session on the head VM:
-
-```bash
-./clusterd --data-dir ~/clusterd-data status
-```
-
-Expect every node listed as `up`, with live CPU/RAM/disk figures.
-
-## 10. Confirm down-detection works for real
-
-Stop the agent on one worker (Ctrl-C, or `kill` its process), wait about 15
-seconds (the default `heartbeat_timeout_secs`), then run `status` again on
-the head — that worker should now show `DOWN` while the others stay
-current.
-
-## If something doesn't connect
-
-- **`status` says "connecting to control socket... is clusterd agent run
-  running on this host?"** — you're running `status` on a machine where the
-  agent isn't up yet, or `--data-dir` doesn't match what the agent was
-  started with.
-- **Worker logs show a TLS/handshake error** — double check `ca.crt`,
-  `node.crt`, and `node.key` in the worker's data directory are the ones
-  `cert issue` produced for *that* worker's name, not a different one or a
-  stale copy.
-- **Worker never appears in `status`** — check `ufw`/security-group rules
-  on the head VM allow inbound TCP on the port you passed to `--listen`,
-  and that the worker's `--head` address is actually reachable
-  (`nc -zv <head-vm-ip> 7700` from the worker is a quick check).
+All commands take `--data-dir DIR` (or the environment variable
+`CLUSTERD_DATA_DIR`) to keep a machine's files somewhere other than
+`~/.local/share/clusterd`.

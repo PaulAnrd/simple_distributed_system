@@ -5,3 +5,12 @@
 # local dev state (dev-convenience dirs, see doc/architecture.md)
 /data/
 /log/
+
+# LaTeX build by-products of doc/doc.tex (doc/doc.pdf itself is kept)
+/doc/*.aux
+/doc/*.log
+/doc/*.out
+/doc/*.toc
+/doc/*.fls
+/doc/*.fdb_latexmk
+/doc/*.synctex.gz

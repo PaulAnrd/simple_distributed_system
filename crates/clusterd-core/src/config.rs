@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
@@ -13,25 +13,39 @@ pub enum Role {
     Worker,
 }
 
+/// A node's configuration. It holds no identity: the node's identifier
+/// lives in its certificate (see [`crate::identity`]), which is the only
+/// thing the head believes. A `node_id` line left in a `config.toml`
+/// written by an earlier version is ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Stable identity generated once by `clusterd init` and reused across
-    /// restarts — the wire protocol and `NodeTable` key everything off this
-    /// rather than off node_name (a human might rename a node; node_id
-    /// never changes without re-running `init`).
-    pub node_id: Uuid,
+    /// Display name. May be changed freely; the node's identity does not
+    /// depend on it.
     pub node_name: String,
     pub role: Role,
     /// Head only: address the control-plane TLS listener binds to.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub listen_addr: Option<SocketAddr>,
-    /// Worker only: head's control-plane address to dial.
+    /// Worker only: head's control-plane address to dial, as `IP:PORT` or
+    /// `HOST:PORT`. A host name is resolved again on every connection
+    /// attempt, so the head may change address without this file changing.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub head_addr: Option<SocketAddr>,
+    pub head_addr: Option<String>,
+    /// How often this node heartbeats.
     #[serde(default = "default_heartbeat_interval_secs")]
     pub heartbeat_interval_secs: u64,
+    /// How long the other side may stay silent before it is given up on:
+    /// on the head, how long without a heartbeat before a node is reported
+    /// down; on a worker, how long without an answer from the head before
+    /// the worker reconnects.
     #[serde(default = "default_heartbeat_timeout_secs")]
     pub heartbeat_timeout_secs: u64,
+    /// Head only: how many days the certificates it issues and renews are
+    /// valid. Absent means the default of 90. Nodes renew by themselves at
+    /// a third of this, so the remaining two thirds are how long a node
+    /// may stay switched off and still come back without help.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cert_validity_days: Option<u32>,
 }
 
 fn default_heartbeat_interval_secs() -> u64 {
@@ -63,10 +77,16 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self) -> Result<()> {
-        match self.role {
-            Role::Head if self.listen_addr.is_none() => return Err(Error::HeadMissingListenAddr),
-            Role::Worker if self.head_addr.is_none() => return Err(Error::WorkerMissingHeadAddr),
+    /// Checks the configuration as a whole. Applied whenever a
+    /// configuration is loaded or saved.
+    pub fn validate(&self) -> Result<()> {
+        validate_node_name(&self.node_name)?;
+        match (self.role, &self.head_addr) {
+            (Role::Head, _) if self.listen_addr.is_none() => {
+                return Err(Error::HeadMissingListenAddr)
+            }
+            (Role::Worker, None) => return Err(Error::WorkerMissingHeadAddr),
+            (Role::Worker, Some(head_addr)) => validate_head_addr(head_addr)?,
             _ => {}
         }
         // A zero interval would make the heartbeat timer panic, and a timeout
@@ -81,8 +101,74 @@ impl Config {
                 timeout: self.heartbeat_timeout_secs,
             });
         }
+        if self
+            .cert_validity_days
+            .is_some_and(|days| !(1..=3650).contains(&days))
+        {
+            return Err(Error::InvalidCertValidity);
+        }
         Ok(())
     }
+
+    /// How long the certificates this head issues are valid.
+    pub fn cert_lifetime(&self) -> Duration {
+        match self.cert_validity_days {
+            Some(days) => Duration::from_secs(u64::from(days) * 24 * 60 * 60),
+            None => crate::identity::DEFAULT_CERT_LIFETIME,
+        }
+    }
+}
+
+/// Checks a node name against the rules of the wire protocol (see
+/// [`clusterd_proto::validate_node_name`]), so that a name the head would
+/// refuse is caught on the machine where it was typed.
+pub fn validate_node_name(name: &str) -> Result<()> {
+    clusterd_proto::validate_node_name(name).map_err(|reason| Error::InvalidNodeName {
+        name: name.to_string(),
+        reason,
+    })
+}
+
+/// Checks that `addr` has the form `IP:PORT` (an IPv6 address in square
+/// brackets) or `HOST:PORT`. Whether a host name resolves is only known
+/// when connecting.
+pub fn validate_head_addr(addr: &str) -> Result<()> {
+    if addr.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    let invalid = || Error::InvalidHeadAddr {
+        addr: addr.to_string(),
+    };
+    let (host, port) = addr.rsplit_once(':').ok_or_else(invalid)?;
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let port_ok = port.parse::<u16>().is_ok_and(|p| p != 0);
+    if host_ok && port_ok {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Creates `dir` readable by its owner only, if it does not exist yet. An
+/// existing directory keeps the permissions its owner gave it.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -115,6 +201,12 @@ pub fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("clusterd.lock")
 }
 
+/// Head only: the nodes that are refused whatever certificate they hold
+/// (see `crate::revocation`).
+pub fn revoked_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("revoked")
+}
+
 pub fn state_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("state.db")
 }
@@ -123,18 +215,47 @@ pub fn state_db_path(data_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[test]
-    fn head_config_round_trips_through_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            node_id: Uuid::now_v7(),
+    fn head_config() -> Config {
+        Config {
             node_name: "head-1".to_string(),
             role: Role::Head,
             listen_addr: Some("0.0.0.0:7700".parse().unwrap()),
             head_addr: None,
             heartbeat_interval_secs: 3,
             heartbeat_timeout_secs: 15,
-        };
+            cert_validity_days: None,
+        }
+    }
+
+    fn worker_config(interval: u64, timeout: u64) -> Config {
+        Config {
+            node_name: "worker-1".to_string(),
+            role: Role::Worker,
+            listen_addr: None,
+            head_addr: Some("127.0.0.1:7700".to_string()),
+            heartbeat_interval_secs: interval,
+            heartbeat_timeout_secs: timeout,
+            cert_validity_days: None,
+        }
+    }
+
+    #[test]
+    fn certificate_lifetime_defaults_to_ninety_days_and_is_bounded() {
+        let mut config = head_config();
+        assert_eq!(config.cert_lifetime(), Duration::from_secs(90 * 86_400));
+        config.cert_validity_days = Some(365);
+        assert!(config.validate().is_ok());
+        assert_eq!(config.cert_lifetime(), Duration::from_secs(365 * 86_400));
+        for bad in [0, 3651] {
+            config.cert_validity_days = Some(bad);
+            assert!(matches!(config.validate(), Err(Error::InvalidCertValidity)));
+        }
+    }
+
+    #[test]
+    fn head_config_round_trips_through_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = head_config();
         config.save(dir.path()).unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.node_name, "head-1");
@@ -143,16 +264,40 @@ mod tests {
     }
 
     #[test]
+    fn worker_config_round_trips_through_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = worker_config(3, 15);
+        config.head_addr = Some("head.local:7700".to_string());
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.role, Role::Worker);
+        assert_eq!(loaded.head_addr.as_deref(), Some("head.local:7700"));
+    }
+
+    #[test]
+    fn config_written_by_an_earlier_version_still_loads() {
+        // Earlier versions stored a node_id here; it now lives in the
+        // certificate, and the stale line must not prevent start-up.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            r#"node_id = "01a1b7cc-1e8a-7d92-9525-907b9c27ba73"
+node_name = "worker-1"
+role = "worker"
+head_addr = "192.168.1.10:7700"
+heartbeat_interval_secs = 3
+heartbeat_timeout_secs = 15
+"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.head_addr.as_deref(), Some("192.168.1.10:7700"));
+    }
+
+    #[test]
     fn head_without_listen_addr_is_rejected() {
-        let config = Config {
-            node_id: Uuid::now_v7(),
-            node_name: "head-1".to_string(),
-            role: Role::Head,
-            listen_addr: None,
-            head_addr: None,
-            heartbeat_interval_secs: 3,
-            heartbeat_timeout_secs: 15,
-        };
+        let mut config = head_config();
+        config.listen_addr = None;
         assert!(matches!(
             config.validate(),
             Err(Error::HeadMissingListenAddr)
@@ -161,31 +306,59 @@ mod tests {
 
     #[test]
     fn worker_without_head_addr_is_rejected() {
-        let config = Config {
-            node_id: Uuid::now_v7(),
-            node_name: "worker-1".to_string(),
-            role: Role::Worker,
-            listen_addr: None,
-            head_addr: None,
-            heartbeat_interval_secs: 3,
-            heartbeat_timeout_secs: 15,
-        };
+        let mut config = worker_config(3, 15);
+        config.head_addr = None;
         assert!(matches!(
             config.validate(),
             Err(Error::WorkerMissingHeadAddr)
         ));
     }
 
-    fn worker_config(interval: u64, timeout: u64) -> Config {
-        Config {
-            node_id: Uuid::now_v7(),
-            node_name: "worker-1".to_string(),
-            role: Role::Worker,
-            listen_addr: None,
-            head_addr: Some("127.0.0.1:7700".parse().unwrap()),
-            heartbeat_interval_secs: interval,
-            heartbeat_timeout_secs: timeout,
+    #[test]
+    fn head_addr_accepts_ip_and_host_names_with_a_port() {
+        for good in [
+            "192.168.1.10:7700",
+            "[::1]:7700",
+            "head:7700",
+            "head-1.lab.example:7700",
+            "pi.local:1",
+        ] {
+            assert!(validate_head_addr(good).is_ok(), "{good:?} should pass");
         }
+        for bad in [
+            "",
+            "head",
+            "head:",
+            ":7700",
+            "head:0",
+            "head:70000",
+            "head:port",
+            "::1:7700",
+            "he ad:7700",
+            "head\n:7700",
+        ] {
+            assert!(
+                matches!(validate_head_addr(bad), Err(Error::InvalidHeadAddr { .. })),
+                "{bad:?} should fail"
+            );
+        }
+    }
+
+    #[test]
+    fn node_name_is_checked_when_the_file_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = worker_config(3, 15);
+        config.node_name = "worker one".to_string();
+        assert!(matches!(
+            config.save(dir.path()),
+            Err(Error::InvalidNodeName { .. })
+        ));
+        let text = toml::to_string_pretty(&config).unwrap();
+        std::fs::write(config_path(dir.path()), text).unwrap();
+        assert!(matches!(
+            Config::load(dir.path()),
+            Err(Error::InvalidNodeName { .. })
+        ));
     }
 
     #[test]

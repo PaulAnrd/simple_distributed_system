@@ -1,0 +1,46 @@
+// What the `clusterd` command and the agent on the same machine say to
+// each other over the agent's Unix-domain control socket. This never
+// leaves the machine. Each frame is a 2-byte big-endian version number
+// followed by one of these messages; see crates/clusterd-core/src/ipc.rs.
+//
+// The same rules of change apply as in wire.proto: add, never reuse.
+syntax = "proto3";
+
+package clusterd.local;
+
+message Request {
+  oneof body {
+    StatusRequest status = 1;
+  }
+}
+
+message StatusRequest {}
+
+message Response {
+  oneof body {
+    StatusResponse status = 1;
+    // The agent could not answer; why.
+    string error = 2;
+  }
+}
+
+message StatusResponse {
+  repeated NodeStatus nodes = 1;
+}
+
+message NodeStatus {
+  // 16 bytes.
+  bytes node_id = 1;
+  string node_name = 2;
+  bool up = 3;
+  uint64 last_seen_secs_ago = 4;
+  float cpu_free_pct = 5;
+  uint32 cpu_count = 6;
+  uint64 mem_total_bytes = 7;
+  uint64 mem_free_bytes = 8;
+  uint64 disk_free_bytes = 9;
+  uint64 running_jobs = 10;
+  string agent_version = 11;
+  // Whole days until the node's certificate expires; negative once it has.
+  sint64 cert_days_left = 12;
+}

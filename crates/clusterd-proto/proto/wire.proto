@@ -1,0 +1,110 @@
+// The messages clusterd nodes exchange over their control connection.
+//
+// One frame (a 4-byte big-endian length, then at most 64 KiB) carries one
+// Envelope, inside a mutually authenticated TLS 1.3 connection. See
+// doc/protocol.md for the rules of the exchange; this file is the
+// definition of the bytes.
+//
+// How this may change without breaking nodes that have not been upgraded
+// yet (the reason this is Protocol Buffers):
+//
+//   - New fields and new messages may be ADDED, with numbers never used
+//     before. A node that does not know a field skips it; a node that does
+//     not know a message ignores it.
+//   - A number, once used, is never reused for something else, and the type
+//     of a field never changes. A field that is no longer wanted is retired
+//     with `reserved`.
+//   - Anything that changes what existing fields MEAN needs a new
+//     PROTOCOL_VERSION (crates/clusterd-proto/src/message.rs), which
+//     nodes compare at the handshake and which must match exactly.
+//
+// Three things can never change at all, because they are how two nodes of
+// different protocol versions tell each other so: Envelope.hello = 1,
+// Hello.protocol_version = 1, and the whole of HelloAck.
+syntax = "proto3";
+
+package clusterd.wire;
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    HelloAck hello_ack = 2;
+    Heartbeat heartbeat = 3;
+    HeartbeatAck heartbeat_ack = 4;
+    CertRenewRequest cert_renew_request = 5;
+    CertRenewed cert_renewed = 6;
+    CertRenewRefused cert_renew_refused = 7;
+  }
+}
+
+// Worker to head, first frame only. Carries no identity: the head takes
+// the node's identifier from the certificate the worker presented.
+message Hello {
+  uint32 protocol_version = 1;
+  // Display name: 1 to 64 ASCII letters, digits, '.', '_' or '-'.
+  string node_name = 2;
+  // How often this worker will heartbeat; at least 1, and shorter than the
+  // head's heartbeat timeout.
+  uint64 heartbeat_interval_secs = 3;
+  // True if this is only a trial: the head answers with HelloAck exactly as
+  // it otherwise would, and then closes the connection without counting
+  // the node as connected. `clusterd join` uses it to find out whether a
+  // machine it has just enrolled can in fact join, without disturbing the
+  // connection that machine's agent may already have.
+  //
+  // Added after version 4 was first used, with no change of version: a
+  // head that does not know the field treats the trial as a real
+  // connection, which the worker then closes.
+  bool probe = 4;
+}
+
+// Head to worker, reply to Hello. If `accepted` is false the head closes
+// the connection after this frame.
+message HelloAck {
+  uint32 protocol_version = 1;
+  bool accepted = 2;
+  // For a human reading logs: at most 256 bytes, no control characters.
+  optional string reason = 3;
+}
+
+// Worker to head, on a timer.
+message Heartbeat {
+  // 0 to 100.
+  float cpu_free_pct = 1;
+  // Logical CPUs; at least 1.
+  uint32 cpu_count = 2;
+  uint64 mem_total_bytes = 3;
+  // At most mem_total_bytes.
+  uint64 mem_free_bytes = 4;
+  uint64 disk_free_bytes = 5;
+  // Job identifiers, 16 bytes each; at most 1024.
+  repeated bytes running_jobs = 6;
+  // 1 to 32 printable ASCII characters, no spaces.
+  string agent_version = 7;
+  // The sender's wall clock when it sampled, in milliseconds since the Unix
+  // epoch. Not used for the timeout.
+  uint64 timestamp_unix_ms = 8;
+}
+
+// Head to worker, reply to every Heartbeat. Its arrival is the
+// information: it tells the worker that the head is alive.
+message HeartbeatAck {}
+
+// Worker to head, when the worker's certificate is due for renewal.
+message CertRenewRequest {
+  // The public half of a key pair the worker has just generated: a raw
+  // P-256 point, 65 bytes (at most 256 accepted).
+  bytes public_key = 1;
+}
+
+// Head to worker, reply to CertRenewRequest.
+message CertRenewed {
+  // The new certificate, in DER; at most 8 KiB.
+  bytes cert_der = 1;
+}
+
+// Head to worker, reply to a CertRenewRequest it does not grant.
+message CertRenewRefused {
+  // As HelloAck.reason.
+  string reason = 1;
+}

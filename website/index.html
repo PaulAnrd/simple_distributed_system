@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>clusterd: several machines, one cluster</title>
+<meta name="claude:search" content="Product website for clusterd, a small command-line tool that pools a few ordinary Linux machines into one cluster with one command per machine. It explains what the tool does, shows a live example of its status table in which you can stop and start machines, and gives a quick start, a datasheet of measured figures, and a plain account of what works today and what is planned. A landing page for an infrastructure tool, in dark teal and amber.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* layout: a narrow left rail of labels with the content to its right;
+     the terminal panel is the one loud element and spans both. */
+  --paper: #edf1ef;
+  --ink: #10201f;
+  --muted: #4d5e5b;
+  --rule: #c3cfcb;
+  --accent: #865000;      /* amber, darkened to be read on paper */
+  --lamp: #ffb000;        /* amber as light: fills and lamps, never text on paper */
+  --on-lamp: #1c1400;
+  --term-bg: #0e2628;
+  --term-ink: #d9e5e1;
+  --term-dim: #86a09b;
+  --term-amber: #ffc04d;
+  --term-rule: #1f4245;
+  --ok: #63d6a0;
+  --down: #ff7466;
+
+  --font-display: "Archivo", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --step--1: 0.875rem;
+  --step-0: 1.0625rem;
+  --step-1: 1.25rem;
+  --step-2: clamp(1.6rem, 2.6vw, 2.25rem);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #0b1718;
+    --ink: #e1eae7;
+    --muted: #94a9a4;
+    --rule: #233a3c;
+    --accent: #ffc04d;
+    --lamp: #ffb000;
+    --on-lamp: #1c1400;
+    --term-bg: #112c2e;
+    --term-ink: #dbe7e3;
+    --term-dim: #8aa49f;
+    --term-amber: #ffc04d;
+    --term-rule: #25494c;
+    --ok: #63d6a0;
+    --down: #ff7466;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #0b1718;
+  --ink: #e1eae7;
+  --muted: #94a9a4;
+  --rule: #233a3c;
+  --accent: #ffc04d;
+  --lamp: #ffb000;
+  --on-lamp: #1c1400;
+  --term-bg: #112c2e;
+  --term-ink: #dbe7e3;
+  --term-dim: #8aa49f;
+  --term-amber: #ffc04d;
+  --term-rule: #25494c;
+  --ok: #63d6a0;
+  --down: #ff7466;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: var(--step-0);
+  line-height: 1.6;
+}
+a { color: var(--accent); text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--lamp); outline-offset: 3px; border-radius: 2px; }
+code, kbd, pre { font-family: var(--font-mono); }
+p code, li code, td code {
+  font-size: 0.92em;
+  padding: 0.08em 0.35em;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.wrap { max-width: 74rem; margin: 0 auto; padding: 0 clamp(1rem, 4vw, 2.5rem); }
+
+/* ---- top bar ------------------------------------------------------- */
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  padding-block: 1.25rem;
+  border-bottom: 1px solid var(--rule);
+}
+.mark {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: var(--step-1);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  text-decoration: none;
+}
+.mark span { color: var(--accent); }
+.top nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; font-size: var(--step--1); }
+.top nav a { color: var(--muted); text-decoration: none; }
+.top nav a:hover { color: var(--ink); text-decoration: underline; }
+.version { font-family: var(--font-mono); color: var(--muted); }
+
+/* ---- hero ---------------------------------------------------------- */
+.hero { padding-block: clamp(2.5rem, 7vw, 5.5rem) clamp(2rem, 5vw, 3.5rem); }
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 2rem clamp(2rem, 5vw, 4.5rem);
+  align-items: end;
+}
+h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.45rem, 4.1vw, 3.3rem);   /* size of the wide line */
+  text-wrap: balance;
+}
+/* The headline is the idea in type: spread out, then pulled together. */
+.h-wide {
+  display: block;
+  font-stretch: 125%;
+  font-weight: 300;
+  letter-spacing: 0.05em;
+  line-height: 1.1;
+}
+.h-tight {
+  display: block;
+  font-stretch: 62%;
+  font-weight: 800;
+  font-size: 2.3em;
+  letter-spacing: -0.005em;
+  line-height: 0.92;
+  margin-top: 0.06em;
+}
+.lede { margin: 0 0 1.5rem; font-size: var(--step-1); line-height: 1.5; max-width: 34rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: center; }
+.button {
+  display: inline-block;
+  padding: 0.7rem 1.15rem;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: var(--step--1);
+  letter-spacing: 0.01em;
+  text-decoration: none;
+  background: var(--lamp);
+  color: var(--on-lamp);
+  border: 1px solid var(--lamp);
+}
+.button:hover { filter: brightness(1.06); }
+.button.quiet { background: transparent; color: var(--ink); border-color: var(--rule); }
+.button.quiet:hover { border-color: var(--ink); filter: none; }
+
+/* ---- terminal ------------------------------------------------------ */
+.terminal {
+  margin-top: clamp(2rem, 5vw, 3.5rem);
+  background: var(--term-bg);
+  color: var(--term-ink);
+  border-radius: 8px;
+  border: 1px solid var(--term-rule);
+  overflow: hidden;
+}
+.term-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+  padding: 0.6rem 1.25rem;
+  border-bottom: 1px solid var(--term-rule);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--term-dim);
+}
+.term-body { overflow-x: auto; padding: 1.1rem 1.25rem 1.25rem; }
+.term-body pre {
+  margin: 0;
+  font-size: clamp(0.75rem, 1.18vw, 0.875rem);
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums;
+  width: max-content;
+  min-width: 100%;
+}
+.prompt { color: var(--term-dim); }
+.cmd { color: var(--term-amber); font-weight: 500; }
+.head-row { color: var(--term-dim); }
+.row { display: inline-block; border-radius: 3px; }
+.row .state-up { color: var(--ok); font-weight: 600; }
+.row .state-down { color: var(--down); font-weight: 600; }
+.row.is-down { color: var(--term-dim); }
+@keyframes beat {
+  from { background-color: color-mix(in srgb, var(--term-amber) 26%, transparent); }
+  to { background-color: transparent; }
+}
+.row.beat { animation: beat 700ms ease-out; }
+
+.term-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  padding: 0.9rem 1.25rem;
+  border-top: 1px solid var(--term-rule);
+}
+.term-controls button {
+  font: 600 0.8125rem/1 var(--font-body);
+  padding: 0.6rem 0.9rem;
+  border-radius: 4px;
+  border: 1px solid var(--term-dim);
+  background: transparent;
+  color: var(--term-ink);
+  cursor: pointer;
+}
+.term-controls button:hover { border-color: var(--term-amber); color: var(--term-amber); }
+.term-controls button[aria-pressed="true"] { background: var(--term-amber); border-color: var(--term-amber); color: var(--on-lamp); }
+.term-controls button[aria-pressed="true"]:hover { color: var(--on-lamp); filter: brightness(1.06); }
+#demo-note { margin: 0; flex: 1 1 18rem; font-size: var(--step--1); line-height: 1.45; color: var(--term-ink); }
+.caption, .band .caption { margin: 0.75rem 0 0; font-size: var(--step--1); color: var(--muted); max-width: 46rem; }
+
+/* ---- bands: rail label + content ----------------------------------- */
+.band {
+  display: grid;
+  grid-template-columns: minmax(0, 10.5rem) minmax(0, 1fr);
+  gap: 1rem clamp(1.5rem, 4vw, 3.5rem);
+  padding-block: clamp(2.5rem, 6vw, 4.5rem);
+  border-top: 1px solid var(--rule);
+}
+.rail {
+  font-family: var(--font-display);
+  font-stretch: 75%;
+  font-weight: 600;
+  font-size: var(--step--1);
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding-top: 0.6rem;
+}
+h2 {
+  margin: 0 0 1.25rem;
+  font-family: var(--font-display);
+  font-stretch: 88%;
+  font-weight: 700;
+  font-size: var(--step-2);
+  line-height: 1.12;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+  max-width: 24ch;
+}
+h3 {
+  margin: 0 0 0.35rem;
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: var(--step-0);
+  line-height: 1.35;
+}
+.band p { margin: 0 0 1rem; max-width: 65ch; }
+.band p:last-child { margin-bottom: 0; }
+
+/* quick start */
+.steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.5rem; counter-reset: step; }
+.steps > li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr);
+  gap: 0 0.75rem;
+}
+.steps > li::before {
+  content: counter(step);
+  font-family: var(--font-display);
+  font-stretch: 62%;
+  font-weight: 800;
+  font-size: 2rem;
+  line-height: 1;
+  color: var(--accent);
+}
+.steps p { margin: 0 0 0.5rem; }
+.command {
+  display: flex;
+  align-items: stretch;
+  max-width: 40rem;
+  background: var(--term-bg);
+  border: 1px solid var(--term-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.command pre {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 0.7rem 1rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--term-amber);
+}
+.command pre .prompt { user-select: none; }
+.command button {
+  flex: 0 0 auto;
+  padding: 0 0.9rem;
+  border: 0;
+  border-left: 1px solid var(--term-rule);
+  background: transparent;
+  color: var(--term-dim);
+  font: 600 0.75rem/1 var(--font-body);
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+.command button:hover { color: var(--term-amber); }
+.steps .after { margin: 0.5rem 0 0; font-size: var(--step--1); color: var(--muted); }
+.band .aside { margin: 2.25rem 0 0; padding-left: 1rem; border-left: 3px solid var(--lamp); font-size: var(--step--1); }
+
+/* what it does */
+.traits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem clamp(1.5rem, 4vw, 3.5rem); }
+.traits p { font-size: 1rem; }
+
+/* datasheet */
+.sheet-scroll { overflow-x: auto; }
+table.sheet { border-collapse: collapse; width: 100%; max-width: 46rem; font-variant-numeric: tabular-nums; }
+.sheet th, .sheet td { padding: 0.65rem 0; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: baseline; }
+.sheet tr:first-child th, .sheet tr:first-child td { border-top: 1px solid var(--rule); }
+.sheet th { width: 44%; padding-right: 1.5rem; font-weight: 400; color: var(--muted); }
+.sheet td { font-family: var(--font-mono); font-size: 0.95rem; }
+.sheet td small { display: block; font-family: var(--font-body); font-size: var(--step--1); color: var(--muted); }
+
+/* where it stands */
+.stand { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem clamp(1.5rem, 3vw, 2.5rem); }
+.stand ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.6rem; font-size: 1rem; line-height: 1.45; }
+.stand h3 { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.85rem; }
+.lamp { flex: 0 0 auto; width: 0.8rem; height: 0.8rem; border-radius: 50%; border: 2px solid var(--muted); }
+.lamp.on { background: var(--lamp); border-color: var(--lamp); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lamp) 28%, transparent); }
+.lamp.half { border-color: var(--lamp); background: linear-gradient(90deg, var(--lamp) 50%, transparent 50%); }
+.caveats { margin-top: 2.5rem; padding-top: 1.5rem; border-top: 1px solid var(--rule); }
+.caveats ul { margin: 0; padding-left: 1.1rem; max-width: 65ch; display: grid; gap: 0.4rem; }
+
+/* footer */
+footer.wrap { border-top: 1px solid var(--rule); padding-block: 2rem 3rem; font-size: var(--step--1); color: var(--muted); }
+footer p { margin: 0 0 0.4rem; max-width: 65ch; }
+
+@media (max-width: 52rem) {
+  .hero-grid { grid-template-columns: minmax(0, 1fr); align-items: start; }
+  h1 { font-size: clamp(1.45rem, 7vw, 2.6rem); }
+  .band { grid-template-columns: minmax(0, 1fr); }
+  .rail { padding-top: 0; }
+  .traits, .stand { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .row.beat { animation: none; }
+  html { scroll-behavior: auto; }
+}
+</style>
+</head>
+<body>
+
+<header class="wrap top">
+  <a class="mark" href="#top">cluster<span>d</span></a>
+  <nav aria-label="On this page">
+    <a href="#start">Quick start</a>
+    <a href="#does">What it does</a>
+    <a href="#figures">Figures</a>
+    <a href="#stands">Where it stands</a>
+    <span class="version">v0.1.0</span>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="wrap hero">
+    <div class="hero-grid">
+      <h1>
+        <span class="h-wide">Several machines.</span>
+        <span class="h-tight">One cluster.</span>
+      </h1>
+      <div>
+        <p class="lede">clusterd pools a handful of ordinary Linux machines. One command creates the cluster and one more adds each machine, over the SSH access you already have. It needs no root, and nothing installed on the other machines first.</p>
+        <div class="actions">
+          <a class="button" href="#start">Quick start</a>
+          <a class="button quiet" href="#stands">What works today</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="terminal">
+      <div class="term-bar">
+        <span>ann@nuc: ~</span>
+        <span>the head of a three-machine pool</span>
+      </div>
+      <div class="term-body" tabindex="0" aria-label="Example terminal session">
+<pre><span class="prompt">$</span> <span class="cmd">clusterd init</span>
+This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clusterd).
+<span class="prompt">$</span> <span class="cmd">clusterd join ann@thinkpad</span>
+'thinkpad' has joined: 2 of 2 machines are up. See `clusterd status`.
+<span class="prompt">$</span> <span class="cmd">clusterd join ann@pi</span>
+'pi' has joined: 3 of 3 machines are up. See `clusterd status`.
+<span class="prompt">$</span> <span class="cmd">watch -n1 clusterd status</span>
+<span id="status-table"><span class="head-row">NAME     UP     CPUS  CPU FREE  MEM TOTAL   MEM FREE  DISK FREE  JOBS VERSION       CERT  LAST SEEN</span>
+<span class="row">nuc      <span class="state-up">up   </span>     4     97.6%     15.5GB     12.9GB    201.4GB     0 0.1.0          89d     0s ago</span>
+<span class="row">pi       <span class="state-up">up   </span>     4     99.8%      3.9GB      3.6GB     45.2GB     0 0.1.0          89d     2s ago</span>
+<span class="row">thinkpad <span class="state-up">up   </span>     8     84.1%     31.1GB     24.7GB    412.0GB     0 0.1.0          89d     1s ago</span></span></pre>
+      </div>
+      <div class="term-controls">
+        <button type="button" id="toggle-thinkpad" data-node="thinkpad" aria-pressed="false">Stop thinkpad</button>
+        <button type="button" id="toggle-pi" data-node="pi" aria-pressed="false">Stop pi</button>
+        <p id="demo-note"><span id="demo-said" role="status">All three machines are answering. Each one sends a heartbeat every 3 seconds.</span> <span id="demo-count" aria-hidden="true"></span></p>
+      </div>
+    </div>
+    <p class="caption">An example you can play with: stop a machine and watch the head report it. The table is what <code>clusterd status</code> prints; the figures are made up, and each command prints a few more lines than shown.</p>
+  </section>
+
+  <section class="wrap band" id="start">
+    <div class="rail">Quick start</div>
+    <div>
+      <h2>From nothing to a working cluster in four commands</h2>
+      <ol class="steps">
+        <li>
+          <div>
+            <p>Build clusterd from its source, on the machine that will be the head. It needs Rust 1.89 or newer and a C compiler, and nothing else.</p>
+            <div class="command"><pre><span class="prompt">$ </span><span data-copy>cargo build --release</span></pre><button type="button">Copy</button></div>
+          </div>
+        </li>
+        <li>
+          <div>
+            <p>Create the cluster.</p>
+            <div class="command"><pre><span class="prompt">$ </span><span data-copy>./target/release/clusterd init</span></pre><button type="button">Copy</button></div>
+            <p class="after">This starts the head's agent as a service and copies the program to <code>~/.local/bin</code>. The next commands assume that folder is on your PATH; on Ubuntu it is from your next login.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <p>Add each machine, from the head.</p>
+            <div class="command"><pre><span class="prompt">$ </span><span data-copy>clusterd join ann@thinkpad</span></pre><button type="button">Copy</button></div>
+            <p class="after">It copies clusterd to the machine, gives it a certificate and starts its agent. It goes through your own <code>ssh</code>, so your keys and your SSH settings work as they already do.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <p>Look at your cluster.</p>
+            <div class="command"><pre><span class="prompt">$ </span><span data-copy>clusterd status</span></pre><button type="button">Copy</button></div>
+          </div>
+        </li>
+      </ol>
+      <p class="aside">If the head has a firewall, let the workers in on port 7700. On Ubuntu that is <code>sudo ufw allow 7700/tcp</code>. When this is what is missing, <code>clusterd join</code> says so.</p>
+    </div>
+  </section>
+
+  <section class="wrap band" id="does">
+    <div class="rail">What it does</div>
+    <div>
+      <h2>Set it up once, then leave it alone</h2>
+      <div class="traits">
+        <div>
+          <h3>Adds a machine in one command</h3>
+          <p><code>clusterd join</code> works over your own SSH connection. Run it again on a machine and it repairs it, keeping the machine's identity.</p>
+        </div>
+        <div>
+          <h3>Looks after itself</h3>
+          <p>Agents run as services that restart if they stop and are set to start at boot. Certificates renew on their own. Workers reconnect when the head comes back.</p>
+        </div>
+        <div>
+          <h3>Notices what stopped</h3>
+          <p>A machine that goes quiet is reported DOWN after 15 seconds. Workers notice a head that has disappeared just as fast.</p>
+        </div>
+        <div>
+          <h3>Encrypts every connection</h3>
+          <p>Machines prove who they are with certificates the cluster issues itself. The key exchange is a post-quantum hybrid, so traffic recorded today is built to stay private later.</p>
+        </div>
+        <div>
+          <h3>Shuts a machine out</h3>
+          <p><code>clusterd node revoke</code> removes a lost or retired machine within seconds, whatever certificate it still holds.</p>
+        </div>
+        <div>
+          <h3>Upgrades one machine at a time</h3>
+          <p>Old and new versions keep working together while you roll a new one out.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap band" id="figures">
+    <div class="rail">Figures</div>
+    <div>
+      <h2>Small enough to forget it is running</h2>
+      <div class="sheet-scroll">
+        <table class="sheet">
+          <tbody>
+            <tr><th scope="row">Program</th><td>one file, 5 MB</td></tr>
+            <tr><th scope="row">Memory per machine</th><td>about 6 MB</td></tr>
+            <tr><th scope="row">Processor use</th><td>0.02 % of one core <small>the head of an idle pool of three</small></td></tr>
+            <tr><th scope="row">Time to add a machine</th><td>3 to 5 s <small>over SSH on a local network</small></td></tr>
+            <tr><th scope="row">Root needed</th><td>none <small>except to open the head's firewall port, if it has one</small></td></tr>
+            <tr><th scope="row">A stopped machine is reported after</th><td>15 s</td></tr>
+            <tr><th scope="row">Key exchange</th><td>X25519MLKEM768 <small>the only one accepted</small></td></tr>
+            <tr><th scope="row">Certificates</th><td>valid 90 days <small>each machine renews its own from day 30</small></td></tr>
+            <tr><th scope="row">Automated tests</th><td>207</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">Measured on a Raspberry Pi with 4 cores and 4 GB of memory, running Ubuntu 24.04.</p>
+    </div>
+  </section>
+
+  <section class="wrap band" id="stands">
+    <div class="rail">Where it stands</div>
+    <div>
+      <h2>What works today, and what does not yet</h2>
+      <p>clusterd is at version 0.1.0. Today it builds the cluster and watches it. Running your jobs on it is what comes next.</p>
+      <div class="stand" style="margin-top:2rem">
+        <div>
+          <h3><span class="lamp on" aria-hidden="true"></span>Works today</h3>
+          <ul>
+            <li>See every machine from the head: up or down, free processor, memory and disk</li>
+            <li>Add a machine with one command, remove one with another</li>
+            <li>Encrypted connections between machines that prove who they are</li>
+            <li>Agents that come back by themselves after a crash</li>
+          </ul>
+        </div>
+        <div>
+          <h3><span class="lamp half" aria-hidden="true"></span>Being built next</h3>
+          <ul>
+            <li>Submit a job from the head and have it run wherever there is room</li>
+            <li>One redundant storage space made of every machine's disks</li>
+          </ul>
+        </div>
+        <div>
+          <h3><span class="lamp" aria-hidden="true"></span>Not planned</h3>
+          <ul>
+            <li>One program using the memory or processors of several machines at once. A single run stays on one machine; clusterd shortens the time a batch of runs takes.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="caveats">
+        <h3>Know this before you rely on it</h3>
+        <ul>
+          <li>The head is a single point of failure, and it holds the key that issues every certificate.</li>
+          <li>It has been reviewed and tested by its authors. Nobody independent has audited it.</li>
+          <li><code>join</code> copies the head's own program, which runs on machines like the head. A machine with another processor architecture needs a program built for it.</li>
+          <li>It runs on Linux, and the service uses systemd.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>clusterd 0.1.0, written in Rust.</p>
+  <p>The design, the protocol and every known limitation are written down in the repository: start with <code>README.md</code>, then <code>doc/doc.pdf</code>.</p>
+</footer>
+
+<script>
+(() => {
+  // ---- the live status table ---------------------------------------
+  // A small simulation of `clusterd status` on the head of a pool: every
+  // machine sends a heartbeat every 3 seconds, and the head reports a
+  // machine DOWN once 15 seconds have passed without one. Those are
+  // clusterd's real defaults; the resource figures are invented.
+  const HEARTBEAT_MS = 3000;
+  const TIMEOUT_S = 15;
+  const table = document.getElementById('status-table');
+  const said = document.getElementById('demo-said');
+  const count = document.getElementById('demo-count');
+  if (!table || !said || !count) return;
+
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const start = Date.now();
+  const nodes = [
+    { name: 'nuc',      cpus: 4, cpu: 97.6, memTotal: '15.5GB', memFree: '12.9GB', disk: '201.4GB', lastBeat: start,        running: true, head: true },
+    { name: 'pi',       cpus: 4, cpu: 99.8, memTotal: '3.9GB',  memFree: '3.6GB',  disk: '45.2GB',  lastBeat: start - 2000, running: true },
+    { name: 'thinkpad', cpus: 8, cpu: 84.1, memTotal: '31.1GB', memFree: '24.7GB', disk: '412.0GB', lastBeat: start - 1000, running: true },
+  ];
+  for (const n of nodes) n.nextBeat = n.lastBeat + HEARTBEAT_MS;
+  let watched = null; // the machine the note under the table is about
+
+  const left = (s, w) => String(s).padEnd(w);
+  const right = (s, w) => String(s).padStart(w);
+  const nameWidth = Math.max(4, ...nodes.map(n => n.name.length));
+  const secondsSince = (n, now) => Math.max(0, Math.floor((now - n.lastBeat) / 1000));
+  const isUp = (n, now) => now - n.lastBeat < TIMEOUT_S * 1000;
+
+  // The same columns and widths as the program's own table.
+  const header = [
+    left('NAME', nameWidth), left('UP', 5), right('CPUS', 5), right('CPU FREE', 9),
+    right('MEM TOTAL', 10), right('MEM FREE', 10), right('DISK FREE', 10),
+    right('JOBS', 5), left('VERSION', 10), right('CERT', 7), right('LAST SEEN', 10),
+  ].join(' ');
+
+  const head = document.createElement('span');
+  head.className = 'head-row';
+  head.textContent = header;
+  table.textContent = '';
+  table.append(head);
+  for (const n of nodes) {
+    n.row = document.createElement('span');
+    n.row.className = 'row';
+    table.append('\n', n.row);
+  }
+
+  function draw(now) {
+    for (const n of nodes) {
+      const up = isUp(n, now);
+      const state = document.createElement('span');
+      state.className = up ? 'state-up' : 'state-down';
+      state.textContent = left(up ? 'up' : 'DOWN', 5);
+      const rest = [
+        right(n.cpus, 5), right(n.cpu.toFixed(1), 8) + '%',
+        right(n.memTotal, 10), right(n.memFree, 10), right(n.disk, 10),
+        right(0, 5), left('0.1.0', 10), right('89d', 7),
+        right(secondsSince(n, now) + 's ago', 10),
+      ].join(' ');
+      n.row.replaceChildren(left(n.name, nameWidth) + ' ', state, ' ' + rest);
+      n.row.classList.toggle('is-down', !up);
+    }
+    if (watched) {
+      let text;
+      let counting = '';
+      if (watched.running) {
+        text = watched.returning
+          ? `Starting ${watched.name}.`
+          : `${watched.name} is back. Its agent reconnected by itself.`;
+      } else if (isUp(watched, now)) {
+        const left = Math.ceil((TIMEOUT_S * 1000 - (now - watched.lastBeat)) / 1000);
+        text = `${watched.name} has stopped answering. The head reports it DOWN ` +
+          `${TIMEOUT_S} seconds after its last heartbeat.`;
+        counting = `${left} s to go.`;
+      } else {
+        text = `${watched.name} is reported DOWN. Start it again and it rejoins by itself.`;
+      }
+      // The sentence is announced to screen readers, so it is written only
+      // when it changes; the countdown beside it is for the eye.
+      if (said.textContent !== text) said.textContent = text;
+      if (count.textContent !== counting) count.textContent = counting;
+    }
+  }
+
+  function tick() {
+    const now = Date.now();
+    for (const n of nodes) {
+      if (n.running && now >= n.nextBeat) {
+        n.lastBeat = now;
+        n.nextBeat = now + HEARTBEAT_MS;
+        n.returning = false;
+        // A little life in the processor figure, within a believable range.
+        const drift = (Math.random() - 0.5) * (n.head ? 1.2 : 3);
+        n.cpu = Math.min(100, Math.max(n.head ? 94 : 62, n.cpu + drift));
+        if (!still) {
+          n.row.classList.remove('beat');
+          void n.row.offsetWidth;
+          n.row.classList.add('beat');
+        }
+      }
+    }
+    draw(now);
+  }
+
+  for (const button of document.querySelectorAll('.term-controls button')) {
+    const node = nodes.find(n => n.name === button.dataset.node);
+    if (!node) continue;
+    button.addEventListener('click', () => {
+      node.running = !node.running;
+      button.setAttribute('aria-pressed', String(!node.running));
+      button.textContent = (node.running ? 'Stop ' : 'Start ') + node.name;
+      watched = node;
+      // A restarted agent connects and sends its first heartbeat within a
+      // second; until then the head shows what it last knew.
+      node.returning = node.running;
+      if (node.running) node.nextBeat = Date.now() + 800;
+      draw(Date.now());
+    });
+  }
+
+  draw(Date.now());
+  setInterval(tick, 250);
+})();
+
+(() => {
+  // ---- copy buttons --------------------------------------------------
+  for (const box of document.querySelectorAll('.command')) {
+    const button = box.querySelector('button');
+    const source = box.querySelector('[data-copy]');
+    if (!button || !source) continue;
+    button.addEventListener('click', async () => {
+      let done = false;
+      try {
+        await navigator.clipboard.writeText(source.textContent);
+        done = true;
+      } catch {
+        // No clipboard here: select the command so that it can be copied by hand.
+        const range = document.createRange();
+        range.selectNodeContents(source);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      button.textContent = done ? 'Copied' : 'Selected';
+      setTimeout(() => { button.textContent = 'Copy'; }, 1600);
+    });
+  }
+})();
+</script>
+</body>
+</html>

@@ -36,7 +36,7 @@ mod tests {
 
         let frame = server.next().await.unwrap().unwrap();
         let decoded = Message::decode(&frame).unwrap();
-        assert_eq!(decoded, msg);
+        assert_eq!(decoded, Some(msg));
     }
 
     #[tokio::test]

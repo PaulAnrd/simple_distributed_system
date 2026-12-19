@@ -24,7 +24,7 @@
   \large Design, wire protocol, operations and limitations\\
   Phase~1: heartbeat and status}
 \author{}
-\date{7 November 2026}
+\date{7 November 2026\\[0.5ex]\normalsize revised 19 December 2026}
 
 \begin{document}
 
@@ -35,15 +35,20 @@ clusterd pools a small number of Linux machines so that independent
 simulation runs can be submitted from one place and placed on whichever
 machine has free capacity, and so that their disks can later be combined
 into redundant shared storage. This document describes the system as
-implemented at the end of Phase~1: one agent binary that runs on every
-machine, a mutually authenticated TLS control channel rooted in a
-cluster-private certificate authority, periodic heartbeats carrying CPU,
+implemented at the end of Phase~1, with the one-command onboarding of
+Phase~3: one agent binary that runs on every machine and is put there,
+enrolled and started by a single \code{clusterd join}, messages in
+Protocol Buffers so that machines can be upgraded one at a time, a
+mutually authenticated TLS control channel with a
+post-quantum key exchange, rooted in a cluster-private certificate
+authority whose certificates carry each machine's identity and role,
+renew themselves and can be revoked, periodic heartbeats carrying CPU,
 memory and disk figures, and a \code{clusterd status} command that shows
-which machines are up. It explains the reasoning behind each design
-choice, gives the complete wire-protocol reference and the procedure for
-deploying on real machines, and then sets out in detail what the current
-design does not do, what it does poorly, and the defects found and fixed
-while writing it.
+which machines are up. It explains the reasoning behind each design choice,
+gives the complete wire-protocol reference and the procedure for deploying
+on real machines, and then sets out in detail what the current design does
+not do, what it does poorly, and the defects found and fixed --- while
+writing it, and in an audit six weeks later.
 \end{abstract}
 
 \tableofcontents
@@ -102,9 +107,9 @@ faster or let it use more memory.
 This document covers Phase~1 as implemented, the phases planned after it,
 and --- in detail --- the current limitations
 (Section~\ref{sec:limitations}). Section~\ref{sec:defects} records the
-defects found while writing it and how they were fixed. Whenever the
-text says ``planned'' or names
-a later phase, the corresponding code does not exist yet.
+defects found while writing it and in a later audit, and how they were
+fixed. Whenever the text says ``planned'' or names a later phase, the
+corresponding code does not exist yet.
 
 This is an engineering description, not a security audit or a
 certification. Before clusterd carries real weight in a critical
@@ -128,20 +133,31 @@ the delegations, including those planned for later phases.
     Problem & Delegated to & clusterd's own job & Phase \\
     \hline
     Encryption and mutual authentication of the control channel
-      & rustls (ring backend)
-      & Create a small cluster CA and one certificate per machine
+      & rustls (aws-lc-rs backend)
+      & Create a small cluster CA and one certificate per machine,
+        stating who the machine is and what it may do; renew and revoke
+        them
       & 1 \\
-    CPU, memory and disk figures
+    CPU and memory figures
       & \code{sysinfo} crate
       & Sample on every heartbeat and report to the head
       & 1 \\
+    Free disk space
+      & the kernel (\code{statvfs})
+      & Ask about the one filesystem that holds the data directory
+      & 1 \\
+    Message encoding
+      & Protocol Buffers (\code{prost})
+      & Define the messages in \code{.proto} files; check what the format
+        cannot express
+      & 1 \\
     Process supervision and start at boot
-      & systemd
-      & Generate unit files, enable and start them, poll their status
+      & systemd, as a user service
+      & Write the unit, enable and start it; no root
       & 3 \\
     Remote authentication and first contact with a new machine
-      & system \code{ssh} and \code{scp}
-      & Invoke them; never reimplement SSH
+      & system \code{ssh}
+      & Invoke it; never reimplement SSH
       & 3 \\
     Redundant distributed storage
       & SeaweedFS (\code{weed})
@@ -173,7 +189,7 @@ large, partially working system (Table~\ref{tab:phases}).
         \code{clusterd cert issue}, \code{clusterd status} \\
     2 --- job submission and scheduling & Not started
       & \code{clusterd run}, placement, log streaming, job persistence \\
-    3 --- automated node join & Not started
+    3 --- automated node join & Done, without root
       & One-command onboarding over SSH, systemd unit installation \\
     4 --- storage orchestration & Not started
       & Pooled redundant storage on SeaweedFS, FUSE mount \\
@@ -229,11 +245,14 @@ only: \code{clusterd} depends on \code{clusterd-core}, which depends on
 \code{clusterd-proto}.
 
 \begin{description}
-  \item[\code{clusterd-proto}] The cross-machine contract: the
-    \code{Message} enum and its framing. It has no opinion about the async
-    runtime beyond the codec trait of \code{tokio-util}. Keeping it
-    separate keeps the contract small, reviewable and testable in
-    isolation, including by fuzzing.
+  \item[\code{clusterd-proto}] The cross-machine contract: the messages,
+    defined in Protocol Buffers (\path{proto/wire.proto}), the
+    \code{Message} enum through which the rest of the program sees them,
+    and their framing. It has no opinion about the async runtime beyond
+    the codec trait of \code{tokio-util}. Keeping it separate keeps the
+    contract small, reviewable and testable in isolation, including by
+    fuzzing. The definitions are compiled at build time by a compiler
+    written in Rust, so building clusterd needs no \code{protoc}.
   \item[\code{clusterd-core}] Everything else, as a library: agent
     runtime, TLS and identity, node table, resource sampling, local
     control protocol and configuration.
@@ -244,23 +263,30 @@ only: \code{clusterd} depends on \code{clusterd-core}, which depends on
 \subsection{Modules of clusterd-core}
 
 \begin{description}
-  \item[\code{config}] The TOML configuration (\code{node_id},
-    \code{node_name}, \code{role}, \code{listen_addr} or
-    \code{head_addr}, heartbeat interval and timeout) and the file layout
-    of the data directory. Validation only checks that a head has a
-    listen address and a worker has a head address.
+  \item[\code{config}] The TOML configuration (\code{node_name},
+    \code{role}, \code{listen_addr} or \code{head_addr}, heartbeat
+    interval and timeout), its validation, and the file layout of the data
+    directory.
   \item[\code{identity}] Generation of the cluster CA and of per-machine
-    certificates with \code{rcgen}.
+    certificates with \code{rcgen}; reading a machine's identifier and
+    validity back out of a certificate; replacing a machine's certificate
+    on disk.
   \item[\code{tls}] Builds the rustls server and client configurations
-    for mutual TLS from PEM files, and installs the ring crypto provider
-    once per process.
+    for mutual TLS from PEM files, with the aws-lc-rs crypto provider,
+    restricted to one post-quantum key exchange, passed to rustls
+    explicitly.
+  \item[\code{revocation}] The head's list of machines it refuses
+    whatever certificate they hold.
   \item[\code{nodes}] The node table: records heartbeats and decides up or
     down. Pure and synchronous.
-  \item[\code{resources}] CPU, memory and disk sampling through
-    \code{sysinfo}.
+  \item[\code{resources}] CPU and memory sampling through
+    \code{sysinfo}, free disk space through \code{statvfs}.
   \item[\code{agent}] The runtime: the head's listener and per-connection
     handling, the head's own heartbeat, and the worker's connect, heartbeat
     and reconnect loop.
+  \item[\code{enroll}] The exchange behind \code{clusterd join}: what a
+    new machine and the head say to each other, and what each does about
+    it. It knows nothing of SSH, which carries it.
   \item[\code{ipc}] The local protocol between the command-line program
     and the agent on the same machine, over a Unix-domain socket.
   \item[\code{error}] One flat error type for the whole crate.
@@ -303,7 +329,7 @@ Figure~\ref{fig:topology} shows the processes and tasks at run time.
     \draw[->] (w2.north) -- (conn.south);
     \draw[->, dashed] (wn.north) -- ([xshift=5mm]conn.south);
     \node[lbl, anchor=east] at (3.3,-6.1)
-      {mutual TLS over TCP,\\opened by the worker:\\Hello, then a heartbeat\\every 3 s};
+      {mutual TLS over TCP,\\opened by the worker:\\Hello, then a heartbeat\\every 3 s, each answered};
   \end{tikzpicture}
   \caption{Run-time structure. Solid arrows into the node table are
     writes; the control socket only reads a snapshot. Workers always open
@@ -321,30 +347,55 @@ crash never leaves a stale lock behind.
 
 \paragraph{Head.}
 \code{run_head} loads its certificate, its private key and the CA
-certificate and builds the TLS server configuration. It then binds both
-the TCP listener and the local control socket \emph{before} starting
-anything else, so that a start-up problem --- port already in use,
-control-socket path too long --- stops the agent with a clear error
-rather than leaving a half-working head. It creates the node table,
-shared between tasks behind a mutex, and spawns two background tasks: a
-loop that samples the head's own resources and records them directly in
-the table (no network round trip to itself), and the control-socket
-server. It then loops forever, accepting connections and spawning one
-task per connection. A failed \code{accept} (in practice, a temporary
-lack of file descriptors) is logged and retried after a short pause; it
-never stops the head.
+certificate, reads its own \code{node_id} from the certificate, and
+builds the TLS server configuration. It then binds both the TCP listener
+and the local control socket \emph{before} starting anything else, so
+that a start-up problem --- port already in use, control-socket path too
+long --- stops the agent with a clear error rather than leaving a
+half-working head. If its own certificate is due for renewal, or has
+expired while the head was off, it issues itself a new one first
+(Section~\ref{sec:renewal}). It creates the node table, shared between
+tasks behind a mutex, and starts two background tasks: a housekeeping loop
+that, once per heartbeat interval, samples the head's own resources and
+records them directly in the table (no network round trip to itself),
+re-reads the list of revoked machines, and renews the head's certificate
+when it falls due; and the control-socket server. It then accepts
+connections for ever, one task per connection, up to 256 at a time
+(\code{MAX_CONNECTIONS}); beyond that a new connection is closed at once.
+A failed \code{accept} (in practice, a temporary lack of file
+descriptors) is logged and retried after a short pause; it never stops
+the head.
+
+The two background tasks are watched. If either stops --- which takes a
+panic --- the head stops with an error naming it, rather than carry on as
+a process that looks alive but reports itself down or cannot be queried.
+A head also refuses to start if the cluster CA has expired or if the list
+of revoked machines cannot be read: in the first case no machine could
+connect, in the second the head would not know whom to refuse.
+All tasks end with the agent: when it is stopped, its connections are
+closed and its control socket is removed.
 
 \paragraph{Worker.}
-A worker (\code{run_worker}) creates one resource sampler for the life of
-the process, then loops forever around one function,
+A worker (\code{run_worker}) first loads its certificate files once, and
+stops with the reason if they are missing or unusable: that is a problem
+no amount of retrying fixes. It then creates one resource sampler for the
+life of the process and loops for ever around one function,
 \code{connect_and_heartbeat}. Each attempt reloads the certificate files
-from disk, opens TCP to the head, completes the TLS handshake, sends
-\code{Hello} and waits for \code{HelloAck} --- all within 10~s --- and
-then waits on two events at once: the heartbeat timer (sample resources
-and send a heartbeat) and incoming data (used only to notice that the
-connection has closed). When the attempt ends for any reason,
-\code{run_worker} waits for a back-off delay and tries again
-(Section~\ref{sec:reconnect}).
+from disk, resolves the head's address, opens TCP to the head, completes
+the TLS handshake, sends \code{Hello} and waits for \code{HelloAck} ---
+all within 10~s --- and then waits on three events at once: the heartbeat
+timer (sample resources, send a heartbeat, and ask for a new certificate
+if the current one is due for renewal), incoming data (the head's
+answers), and the passing of \code{heartbeat_timeout_secs} without
+anything from the head (Section~\ref{sec:headgone}). When the attempt
+ends for any reason, \code{run_worker} waits for a back-off delay and
+tries again (Section~\ref{sec:reconnect}).
+
+\paragraph{Stopping.}
+\code{clusterd agent run} stops on \code{SIGINT} (Ctrl-C) or
+\code{SIGTERM} with exit status~0: it drops the agent, which closes its
+connections and, on the head, removes the control socket. There is no
+goodbye message; the other side notices the closed connection.
 
 \paragraph{Command-line program.}
 \code{clusterd status} never touches the network. It connects to the
@@ -352,16 +403,32 @@ connection has closed). When the attempt ends for any reason,
 request and prints the reply. The intended use is to SSH into the head
 and run commands there: the command needs no network credentials of its
 own, and it answers from data the head has already accumulated, with no
-round trip to the workers.
+round trip to the workers. The one command that reaches another machine,
+\code{clusterd join}, does so through the operator's own \code{ssh}
+(Section~\ref{sec:join}).
+
+\paragraph{As a service.}
+On a real machine the agent is not run by hand. \code{clusterd init} and
+\code{clusterd join} install it as a systemd \emph{user} service: a unit
+in the user's own configuration directory, running the executable from
+\path{~/.local/bin}, restarted if it stops, and --- with ``lingering''
+switched on for the user, which a user may do for themselves --- started
+when the machine boots. A user service is what lets a machine be set up
+completely without root: the agent needs no privilege to run, so it
+should need none to be installed.
 
 \subsection{Concurrency model}
 
-The agent runs on the multi-threaded Tokio runtime. The only shared
-mutable state is the node table, behind a standard (blocking) mutex. Every
-critical section is a hash-map insert or a copy of the table, and the
-lock is never held across an \code{.await}, so a blocking mutex is the
-right tool. Each worker connection has its own task, so a slow or
-misbehaving connection does not hold up the others.
+The agent runs on the multi-threaded Tokio runtime. The shared mutable
+state is the node table and the registry of which connection currently
+serves each machine, each behind a standard (blocking) mutex. Every
+critical section is a hash-map operation or a copy of the table, and no
+lock is held across an \code{.await}, so a blocking mutex is the right
+tool. Each worker connection has its own task, so a slow or misbehaving
+connection does not hold up the others; every send has a time limit, so
+a peer that stops reading cannot hold its task for ever. The one call
+that may block for an unbounded time, the query for free disk space, runs
+on Tokio's blocking pool.
 
 \subsection{State and persistence}
 
@@ -373,6 +440,7 @@ database, \code{state.db}, is reserved in \code{config} but not used.
 
 % ======================================================================
 \section{Identity and trust}
+\label{sec:identity}
 % ======================================================================
 
 \subsection{Trust model}
@@ -382,15 +450,33 @@ Trust is rooted in a small certificate authority created by
 connection uses mutual TLS. The head requires a client certificate signed
 by the cluster CA; there is no anonymous mode. The worker verifies the
 head's certificate against the same CA. The system's trust store is never
-consulted. The cryptography is done by rustls with the ring backend; only
-TLS~1.3 is compiled in (the \code{tls12} feature of rustls is not
+consulted. The cryptography is done by rustls with the aws-lc-rs backend;
+only TLS~1.3 is compiled in (the \code{tls12} feature of rustls is not
 enabled).
+
+\paragraph{Post-quantum key exchange.}
+The session keys of every connection are agreed with X25519MLKEM768, a
+hybrid: the key is derived from both a classical exchange (X25519) and a
+post-quantum one (ML-KEM-768), so it is safe unless \emph{both} are
+broken. This is what protects against an adversary who records traffic
+today to decrypt it once a quantum computer exists. It is the only key
+exchange either side offers or accepts, rather than merely the preferred
+one: every machine runs the same code, so there is nobody to remain
+compatible with, and with no classical-only exchange on offer there is
+nothing to downgrade a connection to. A worker's log names the exchange
+in use each time it connects.
+
+This protects confidentiality. Authentication still rests on classical
+signatures (ECDSA P-256 certificates), which is the present state of the
+art: forging one would take a quantum computer at the time of the
+connection, not one built afterwards
+(Section~\ref{sec:lim-security}).
 
 This is a deliberate choice over a shared secret: rustls does all the
 cryptography, and clusterd only decides who gets a signed certificate.
-In Phase~3, delivering a certificate to a new machine will ride on SSH,
-which is already an authenticated channel to that machine --- one trust
-mechanism bootstrapping the other.
+Delivering a certificate to a new machine rides on SSH, which is already
+an authenticated channel to that machine --- one trust mechanism
+bootstrapping the other (Section~\ref{sec:join}).
 
 \subsection{Certificates}
 
@@ -402,73 +488,253 @@ mechanism bootstrapping the other.
     \hline
     Cluster CA
       & Self-signed; common name ``clusterd cluster CA''; marked as a CA
-        with no limit on path length; ECDSA P-256 key. Created once per
-        cluster, on the head. \\
-    Machine certificate (head and each worker)
-      & Signed by the cluster CA; common name set to the machine's name;
-        one subject alternative name, \code{DNS:clusterd-node}, identical
-        for every machine; ECDSA P-256 key; no key-usage or
-        extended-key-usage extension. \\
+        with path length~0, so it can sign machine certificates and
+        nothing that could itself sign; key usage limited to signing
+        certificates and revocation lists; ECDSA P-256 key; valid for
+        10~years. Created once per cluster, on the head. \\
+    Head certificate
+      & Signed by the cluster CA; common name set to the head's name;
+        subject alternative names \code{DNS:clusterd-head} and
+        \code{URI:urn:uuid:} followed by the head's \code{node_id};
+        extended key usage \emph{server authentication} only; not a CA;
+        ECDSA P-256 key; valid for 90~days by default. \\
+    Worker certificate
+      & Signed by the cluster CA; common name set to the name given to
+        \code{cert issue}; one subject alternative name,
+        \code{URI:urn:uuid:} followed by the worker's \code{node_id}, and
+        no DNS name; extended key usage \emph{client authentication}
+        only; not a CA; ECDSA P-256 key; valid for 90~days by default. \\
     \hline
   \end{tabular}
-  \caption{Certificates issued by clusterd. Both kinds use the
-    \texttt{rcgen} default validity, 1~January~1975 to 1~January~4096.}
+  \caption{Certificates issued by clusterd. Each is dated one hour into
+    the past, so that a machine whose clock runs slightly behind the
+    issuer's does not see a new certificate as not yet valid.}
   \label{tab:certs}
 \end{table}
 
-\paragraph{Why every machine has the same name.}
-Authorisation comes entirely from ``this certificate was signed by our
-CA'', not from matching a host name. A fixed subject alternative name
-(\code{clusterd-node}, the constant \code{NODE_SAN}) avoids any
-dependence on DNS or reverse DNS on a small local network, and lets a
-worker reach the head by IP address while still performing standard TLS
-server-name verification: the worker always asks for \code{clusterd-node}.
-The price of this choice is discussed in
-Section~\ref{sec:lim-security}.
+\paragraph{A certificate says who its holder is.}
+The \code{node_id} --- the identifier under which a machine appears in
+the node table --- is written into the machine's certificate when the
+certificate is issued, as a \code{urn:uuid:} URI. The head takes a
+connection's \code{node_id} from the certificate the peer presented and
+proved possession of during the TLS handshake. No message carries an
+identifier, so there is nothing a peer could say to be taken for another
+machine: its identity is exactly as strong as the handshake.
+
+\paragraph{A certificate says what its holder may do.}
+The head's certificate is a TLS \emph{server} certificate; a worker's is
+a TLS \emph{client} certificate. rustls enforces the extended key usage
+on both sides, so a worker's certificate is refused if it is presented by
+something claiming to be the head, and the head's certificate is refused
+if it is used to join as a worker. In addition, only the head's
+certificate carries the name that workers ask for.
+
+\paragraph{Why the head's name is a fixed label.}
+A worker always asks for the name \code{clusterd-head} (the constant
+\code{HEAD_SAN}), whatever address it dialled. Whether a peer is the head
+is thus decided by ``does it hold the certificate our CA issued for the
+head'', not by DNS or reverse DNS, which would be fragile on a small
+local network. This lets a worker reach the head by IP address, by host
+name or through a tunnel while still performing standard TLS server-name
+verification.
 
 \paragraph{How a certificate is issued.}
-\code{rcgen} cannot load a signing handle directly from a PEM file.
-\code{issue_node_cert} therefore rebuilds the CA's parameters from its
-certificate and signs them again with the original CA key, which gives an
-issuer handle; the new machine certificate is then signed with the
-original CA key. The rebuilt CA certificate is only used in memory and is
-never written out. The integration test confirms that rustls accepts
-certificates issued this way.
+\code{rcgen} signs with a certificate object it has built itself and
+cannot load one from a PEM file. The issuer is therefore rebuilt, each
+time, from the CA key and the same parameters the CA was created with. A
+certificate takes from its issuer the issuer's name and key, so the
+rebuilt object stands in for the CA on disk exactly if those two are the
+same, which is checked: a CA key that does not belong to the CA
+certificate is refused rather than used to produce certificates nobody
+would accept. The rebuilt CA certificate is only used in memory and is
+never written out.
 
-\subsection{Three identifiers}
+\subsection{Validity and renewal}
+\label{sec:renewal}
 
-A machine is known by three things, summarised in
-Table~\ref{tab:identities}.
+A machine certificate is valid for 90~days, or for the number of days set
+as \code{cert_validity_days} in the head's \code{config.toml}; the CA
+certificate for 10~years. rustls refuses a certificate outside its
+validity, on both sides, and the head closes a connection whose
+certificate expires while it is open. A certificate that leaks is thus of
+use for a bounded time.
+
+Nobody has to renew anything. Once a third of a certificate's lifetime
+has passed --- 30~days by default --- its holder replaces it:
+
+\begin{itemize}
+  \item A \emph{worker} generates a new key pair and sends the public
+    half to the head in \code{CertRenewRequest}. The head issues a
+    certificate for that key and for the identity the worker
+    \emph{connected} with --- the request names none, so a worker can
+    renew itself and nobody else --- and returns it in
+    \code{CertRenewed}. The worker's private key never leaves the worker.
+    Before using the reply, the worker checks that it is for its own
+    \code{node_id}, for the key it sent, valid for longer than the
+    certificate it replaces, accepted by the cluster CA as a worker
+    certificate, and usable together with the new key. Only then does it
+    replace its files and reconnect with the new certificate, so that the
+    head sees, and \code{status} shows, the certificate the machine
+    really has. A reply that fails any check leaves the current
+    certificate in place; the worker asks again an hour later.
+  \item The \emph{head} issues itself a new certificate with the CA key
+    it holds: when it starts, if renewal is due or the certificate has
+    expired while the head was off, and while it runs. Connections
+    accepted from then on are served with the new one; open connections
+    are not disturbed.
+\end{itemize}
+
+Renewing at a third leaves the other two thirds --- 60~days by default ---
+as the time a machine may be switched off, or the head unreachable, before
+anything expires. A worker that stays off longer cannot renew by itself
+any more; its log says so, with the command that gives it a new
+certificate under the same identity. \code{clusterd status} shows the
+days left on every machine's certificate.
+
+\paragraph{Replacing the files safely.}
+A machine's certificate and key are two files, and two files cannot be
+replaced in one atomic step. A power cut between the two would leave the
+certificate of one pair with the key of the other, and a machine that can
+never connect again. The replacement is therefore made finishable: both
+new files are first written completely under other names, the key before
+the certificate, and only then renamed into place. Whenever the files are
+about to be loaded, clusterd looks for the traces of an interrupted
+replacement and either completes it (the new pair was fully written) or
+discards it (it was not). A test interrupts the replacement at each step
+and checks that one whole pair remains every time.
+
+\paragraph{The CA certificate is the exception.}
+It is not renewed: every machine holds a copy, so replacing it means
+visiting every machine. The head warns in its log from 180~days before
+the CA expires, and refuses to start once it has
+(Section~\ref{sec:lim-security}).
+
+\subsection{Revocation}
+\label{sec:revocation}
+
+A certificate cannot be taken back once handed out, and it stays valid
+until it expires. To shut a machine out before then --- one that is
+retired, lost, or no longer trusted --- the machine itself is revoked:
+\begin{verbatim}
+clusterd node revoke worker-3
+\end{verbatim}
+This adds the machine's \code{node_id} to the file \code{revoked} in the
+head's data directory. From then on the head refuses that identifier at
+the handshake, telling the machine why; closes its connection, if it has
+one, at its next message; drops it from the node table; and does not renew
+its certificate, which therefore runs out. A running head notices a
+change to the file within one heartbeat interval, and reads the file when
+it starts. \code{clusterd node unrevoke} takes a machine off the list.
+
+The file is plain text, one identifier per line followed by a note (by
+default the machine's name and the date). It is replaced as a whole on
+every change, never modified in place. A line that cannot be read is an
+error, not something to skip, since skipping it would quietly readmit a
+machine someone meant to keep out: a head does not start with such a
+file, and a head that is running keeps the last list it could read and
+reports the problem.
+
+There is no such list on workers. A worker has one peer, the head, and
+the head cannot be revoked separately from the CA whose key lies next to
+its own: if the head is compromised, the cluster has to be created again.
+
+\subsection{Joining a machine}
+\label{sec:join}
+
+A machine becomes a worker with one command, run on the head:
+\begin{verbatim}
+clusterd join ann@worker-1
+\end{verbatim}
+Everything on the other machine is done over the operator's own
+\code{ssh}, as the operator. Nothing of clusterd has to be there first,
+SSH is not reimplemented, and whatever lets the operator log in to that
+machine --- keys, an agent, a password, a jump host in the SSH
+configuration --- works here too. One authenticated connection is shared
+by all the steps, so a password is asked for at most once. No step needs
+root. \code{join}:
+
+\begin{enumerate}
+  \item \emph{Looks at the machine}: its operating system and processor,
+    its host name, and the address its SSH connection comes from. That
+    last one is the address at which the machine sees the head, so nobody
+    has to type it; the machine is told to reach the head there, on the
+    head's port. The host name becomes the worker's name. Both can be
+    given explicitly instead.
+  \item \emph{Puts the executable there}, as \path{~/.local/bin/clusterd}:
+    the head's own, if the machine is of the same kind as the head;
+    otherwise one given with \code{--binary}. It then runs it there and
+    checks that it reports the head's version, which catches an
+    executable that does not run on that machine before anything else is
+    done.
+  \item \emph{Enrols it.} The machine generates a key pair and sends the
+    public half. The head issues a certificate for that key, with a new
+    \code{node_id}, and sends it back with the CA certificate. The machine
+    checks both --- the certificate is for its key and is accepted by
+    that CA as a worker's --- and only then writes its files. Its private
+    key never leaves it, and an enrolment that is interrupted leaves the
+    machine as it was. Lastly the machine tries the handshake with the
+    head --- as a trial, which the head answers without counting the
+    machine as connected --- and reports what happened: a firewall on the
+    head shows here, with its remedy, rather than later as a worker that
+    never appears.
+  \item \emph{Starts the agent} there as a service.
+  \item \emph{Waits} until the head has heard from the agent it has just
+    started, and says so.
+\end{enumerate}
+
+Run on a machine that already is a worker, \code{join} does the same and
+the machine keeps its \code{node_id}. That makes it the repair for a
+worker whose certificate ran out while it was switched off, and the way
+to bring a worker up to the head's version of clusterd. It refuses a
+machine that is itself a head, which would lose its cluster's CA key, and
+a machine that has been revoked.
+
+\paragraph{What this rests on.}
+The enrolment exchange does not authenticate the two sides to each other:
+neither has anything to prove itself with yet. That is the channel's job.
+A machine joined this way is exactly as trustworthy as the SSH connection
+to it, which is why \code{join} uses \code{ssh} itself, with its host-key
+checking, rather than a channel of its own. The first connection to a
+machine whose host key is not yet known is where that matters, as with
+any use of SSH.
+
+\subsection{Identity, name and certificate}
+
+Table~\ref{tab:identities} summarises what a machine is known by.
 
 \begin{table}[htbp]
   \centering
   \begin{tabular}{L{0.17\textwidth}L{0.33\textwidth}L{0.38\textwidth}}
     \hline
-    Identifier & Origin & Used for \\
+    Item & Origin & Used for \\
     \hline
+    Certificate
+      & \code{clusterd init} (head); \code{clusterd join}, or
+        \code{clusterd cert issue} by hand (workers)
+      & Admission to the cluster, in one role; carries the \code{node_id} \\
     \code{node_id}
-      & UUID version~7, generated by \code{clusterd init}, stored in
-        \code{config.toml}
-      & Key of the node table; stable across restarts and renames \\
+      & UUID version~7, generated when the certificate is issued and
+        stored in it; \code{cert issue --node-id} reuses an existing one
+      & Key of the node table. Changes only if the machine is issued a
+        certificate with a new identifier \\
     \code{node_name}
       & \code{--node-name} of \code{clusterd init}, stored in
-        \code{config.toml}
+        \code{config.toml}, announced in \code{Hello}
       & Display only; may be changed without changing the identity \\
-    Certificate
-      & \code{clusterd init} (head) or \code{clusterd cert issue}
-        (workers); its common name comes from \code{--name}
-      & Admission to the cluster: any valid certificate is admitted \\
     \hline
   \end{tabular}
-  \caption{The three identifiers of a machine.}
+  \caption{What a machine is known by.}
   \label{tab:identities}
 \end{table}
 
-These three are \emph{not} bound to each other. The head admits any
-connection presenting a valid certificate and then believes whatever
-\code{node_id} and \code{node_name} the \code{Hello} message announces;
-the certificate's common name is never compared with the announced name.
-Section~\ref{sec:lim-security} discusses the consequences.
+The identifier and the certificate are one thing: a machine cannot have
+one without the other, and the head believes only the certificate. The
+name is deliberately not bound to anything. It is a label for humans,
+restricted to 1--64 ASCII letters, digits, dots, underscores and hyphens
+so that it is safe to print, and two machines may carry the same name;
+\code{status} still shows them as two rows. The common name in a
+certificate records the name given at issue time for a human inspecting
+the file, and is not read back.
 
 \subsection{Key files and privileges}
 
@@ -479,25 +745,60 @@ therefore no moment at which a key is on disk with wider permissions ---
 even when a key file with wider permissions already existed --- and a
 process that had the old file open never sees the new key. Certificates
 and the configuration are not secret and use default permissions.
+\code{clusterd init} creates the data directory with mode \code{0700},
+and \code{cert issue} does the same for its output directory; a directory
+that already exists keeps the permissions its owner gave it. The control
+socket is set to mode \code{0600} when it is bound, whatever the umask:
+only the user who runs the agent can query it. The head keeps the CA key
+in memory while it runs, since it needs it to renew certificates.
 
-The agent runs without privileges: \code{sysinfo} reads \path{/proc} and
-filesystem statistics without root. Root will be needed in Phase~3
-(installing systemd units) and Phase~4 (managing FUSE mounts). The plan is
-to grant narrow Linux capabilities, or to use a helper with a tightly
+The agent runs without privileges: reading \path{/proc} and asking for a
+filesystem's free space need no root. Nor does installing it, as a user
+service. Root will be needed in Phase~4 (managing FUSE mounts). The plan
+is to grant narrow Linux capabilities, or to use a helper with a tightly
 scoped \code{sudo} rule, rather than run the whole agent as root.
 
 \subsection{Untrusted input}
 
-The message decoder is the one function that parses bytes fully
-controlled by the other side of a connection. Its input is bounded to
-16~MiB, both by the framing codec and again inside
-\code{Message::decode}; it returns an error rather than panicking; and it
-is covered by adversarial tests: every truncation of a valid message,
-garbage bytes, empty input, an oversized buffer, an oversized length
-prefix, and a property-based test that feeds it arbitrary byte strings
-of up to 4~KiB. Frames are parsed only after the TLS handshake has
-succeeded, so a peer without a valid certificate never reaches the
-decoder.
+Frames are parsed only after the TLS handshake has succeeded, so a peer
+without a valid certificate never reaches the decoder. What a peer
+\emph{with} a valid certificate sends is still not trusted:
+
+\begin{itemize}
+  \item \emph{Size.} A frame is at most 64~KiB (\code{MAX_FRAME_LEN}),
+    enforced by the framing codec before the payload is read and again
+    inside \code{Message::decode}. Within a frame, a length prefix larger
+    than the bytes that follow is an error; nothing is allocated on the
+    strength of a claimed length.
+  \item \emph{Form.} A frame must be exactly one message: bytes left over
+    after it are an error.
+  \item \emph{Content.} \code{Message::decode} returns only messages that
+    pass \code{Message::validate}: a node name of 1--64 characters from
+    a printable ASCII alphabet, a version string of 1--32 printable ASCII
+    characters, a free-CPU figure that is a number between 0 and 100, at
+    least one CPU, no more free memory than total memory, at most 1024
+    job identifiers, a rejection reason of at most 256 bytes without
+    control characters. The strings matter because they end up in the
+    operator's terminal: without the restriction, a peer could send
+    escape sequences that rewrite what \code{clusterd status} shows.
+    \code{Message::encode} applies the same checks, so a machine cannot
+    send what it would not accept.
+  \item \emph{Quantity.} The head holds at most 256 connections, one per
+    machine, each given 10~s to complete its handshake and closed after
+    \code{heartbeat_timeout_secs} of silence.
+\end{itemize}
+
+The decoder returns an error rather than panicking, and is covered by
+adversarial tests: every truncation of a valid message, garbage, empty
+input, an oversized buffer, an oversized length prefix, trailing bytes,
+each kind of invalid content, and four property-based tests. Three of
+those are built to get \emph{past} the first four bytes of a message ---
+the variant tag, of which only four values are valid: valid messages that
+must round-trip; valid messages with bytes overwritten, cut off or
+appended; and arbitrary bytes behind a valid tag. The fourth feeds fully
+random bytes, which in practice exercises only the rejection of an
+unknown tag (Section~\ref{sec:defects}, D10) and is kept for what little
+that covers.
 
 % ======================================================================
 \section{Wire protocol}
@@ -512,21 +813,36 @@ From the bottom up, a connection consists of:
 
 \begin{enumerate}
   \item one TCP connection per worker, opened by the worker;
-  \item mutual TLS~1.3 over it;
+  \item mutual TLS~1.3 over it, with the X25519MLKEM768 key exchange;
   \item length-delimited frames: a 4-byte big-endian length followed by
-    the payload, at most 16~MiB (\code{MAX_FRAME_LEN}). Both sides build
+    the payload, at most 64~KiB (\code{MAX_FRAME_LEN}). Both sides build
     the codec through the single function
     \code{clusterd_proto::message_codec}, so their limits cannot differ;
-  \item one \code{Message} per frame, encoded with bincode~1.3 in its
-    default configuration: little-endian fixed-width integers, a 4-byte
-    tag for the enum variant, an 8-byte length before every string and
-    list. A heartbeat is on the order of a hundred bytes.
+  \item one message per frame, in Protocol Buffers: an \code{Envelope}
+    holding exactly one of the messages of
+    Section~\ref{sec:messages}, as defined in
+    \path{crates/clusterd-proto/proto/wire.proto}. A heartbeat is a few
+    dozen bytes; the largest possible one, listing 1024 jobs, about
+    18~KiB.
 \end{enumerate}
+
+\paragraph{Why Protocol Buffers.}
+Every field is written with its number, so a receiver can tell what it is
+looking at and skip what it does not know. That is what allows a cluster
+to be upgraded one machine at a time (Section~\ref{sec:versioning}): the
+encoding used before, bincode, wrote the fields one after another with no
+labels, so that any change made old and new versions unable to read each
+other; it had also ceased to be maintained. The price is that Protocol
+Buffers guarantees less: it has no required fields and no ranges, so a
+message with nothing in it decodes, as zeros and empty strings. The
+checks of Section~\ref{sec:identity} are what stand between that and the
+rest of the program, which only ever sees messages that passed them.
 
 \paragraph{Why not gRPC or QUIC.}
 gRPC (through \code{tonic}) brings a large dependency tree ---
-\code{prost}, \code{hyper}, \code{h2}, \code{tower} --- built for problems
-of many services behind load balancers, which this system does not have.
+\code{hyper}, \code{h2}, \code{tower} --- built for problems of many
+services behind load balancers, which this system does not have. All that
+clusterd takes from that world is the message encoding.
 QUIC's strengths are surviving packet loss and changing network paths on
 unreliable networks; on a trusted local network that complexity buys
 nothing.
@@ -534,8 +850,9 @@ nothing.
 \paragraph{Why the worker opens the connection.}
 Only the workers need to know an address, the head's. The head never has
 to track or dial worker addresses, so a worker whose IP address changes
-(for example on a DHCP renewal) simply reconnects. The converse is that
-the head's address must stay fixed (Section~\ref{sec:lim-availability}).
+(for example on a DHCP renewal) simply reconnects. The head's address
+may be given as a host name, which the worker resolves again at every
+connection attempt.
 
 \subsection{Connection life cycle}
 
@@ -547,146 +864,247 @@ the head's address must stay fixed (Section~\ref{sec:lim-availability}).
       note/.style={font=\scriptsize, align=left, anchor=west}]
     \node[draw, minimum width=1.8cm] (w) at (0,0) {worker};
     \node[draw, minimum width=1.8cm] (h) at (6,0) {head};
-    \draw[dashed] (w.south) -- (0,-6.3);
-    \draw[dashed] (h.south) -- (6,-6.3);
+    \draw[dashed] (w.south) -- (0,-7.1);
+    \draw[dashed] (h.south) -- (6,-7.1);
     \draw[->]  (0,-0.9) -- node[above] {TCP connect} (6,-0.9);
     \draw[<->] (0,-1.7) -- node[above] {mutual TLS 1.3 handshake} (6,-1.7);
-    \draw[->]  (0,-2.5) -- node[above] {Hello (version, node\_id, name)} (6,-2.5);
+    \draw[->]  (0,-2.5) -- node[above] {Hello (version, name, interval)} (6,-2.5);
     \draw[<-]  (0,-3.3) -- node[above] {HelloAck (accepted = true)} (6,-3.3);
     \draw[->]  (0,-4.1) -- node[above] {Heartbeat (at once)} (6,-4.1);
-    \draw[->]  (0,-4.9) -- node[above] {Heartbeat (after 3 s)} (6,-4.9);
-    \draw[->]  (0,-5.7) -- node[above] {Heartbeat (after 6 s) \dots} (6,-5.7);
-    \node[note] at (6.2,-2.6) {checks the version;\\on mismatch: HelloAck\\(accepted = false), close};
-    \node[note] at (6.2,-4.9) {each heartbeat is\\recorded under the\\node\_id of the Hello};
+    \draw[<-]  (0,-4.9) -- node[above] {HeartbeatAck} (6,-4.9);
+    \draw[->]  (0,-5.7) -- node[above] {Heartbeat (after 3 s)} (6,-5.7);
+    \draw[<-]  (0,-6.5) -- node[above] {HeartbeatAck \dots} (6,-6.5);
+    \node[note] at (6.2,-1.7) {node\_id read from the\\worker's certificate};
+    \node[note] at (6.2,-2.9) {checks version, name,\\certificate, interval;\\else HelloAck\\(accepted = false), close};
+    \node[note] at (6.2,-4.5) {each heartbeat is\\recorded under the\\certificate's node\_id\\and answered};
   \end{tikzpicture}
-  \caption{A successful connection. After HelloAck the head sends
-    nothing more; the channel is one-way.}
+  \caption{A successful connection. The worker treats the head's answers
+    as proof that the head is alive.}
   \label{fig:sequence}
 \end{figure}
 
 Figure~\ref{fig:sequence} shows a successful connection. Step by step:
 
 \begin{enumerate}
-  \item The worker opens TCP to \code{head_addr} and completes the TLS
-    handshake. The worker checks that the head's certificate is signed by
-    the cluster CA and carries the name \code{clusterd-node}; the head
-    checks that the worker's certificate is signed by the cluster CA.
+  \item The worker resolves and opens TCP to \code{head_addr} and
+    completes the TLS handshake. The worker checks that the head's
+    certificate is signed by the cluster CA, is a server certificate and
+    carries the name \code{clusterd-head}; the head checks that the
+    worker's certificate is signed by the cluster CA and is a client
+    certificate, and reads the worker's \code{node_id} from it.
   \item The worker sends \code{Hello} as the first frame.
-  \item The head compares \code{protocol_version} with its own. On a
-    mismatch it sends, on a best-effort basis, \code{HelloAck} with
-    \code{accepted} set to false and a \code{reason}, then closes the
-    connection. Otherwise it replies with \code{accepted} set to true. Any
-    other first message closes the connection.
+  \item The head reads the protocol version of the \code{Hello} before
+    anything else in it, and only then looks at the rest. It refuses the worker --- by sending, on a
+    best-effort basis, \code{HelloAck} with \code{accepted} set to false
+    and a \code{reason}, then closing the connection --- if the version
+    differs from its own; if the name is not acceptable; if the worker's
+    certificate carries no \code{node_id} (one issued before identifiers
+    were put in certificates) or carries the head's own; if the machine
+    has been revoked (Section~\ref{sec:revocation}); or if the
+    worker's heartbeat interval is not shorter than the head's heartbeat
+    timeout, since such a worker would be reported down between two of
+    its heartbeats. Otherwise it replies with \code{accepted} set to
+    true. A first frame that is not a \code{Hello}, or cannot be decoded,
+    closes the connection without a reply.
+  \item If the same machine already has a connection open, the head
+    closes the older one: a machine has one connection at a time. This is
+    normally a worker reconnecting before the head has noticed that its
+    old connection died. If it keeps happening, two machines are running
+    with the same certificate, and the head's log says so.
   \item The worker starts heartbeating: the first heartbeat immediately,
     then one every \code{heartbeat_interval_secs} (3~s by default). If the
     worker falls behind, missed ticks are delayed rather than sent in a
     burst.
   \item The head records each heartbeat in the node table under the
-    \code{node_id} given in \code{Hello}. A heartbeat carrying a different
-    \code{node_id} is logged and dropped. Other message types are logged
-    and ignored. A frame that cannot be decoded closes the connection.
+    \code{node_id} of the connection's certificate and answers it with
+    \code{HeartbeatAck}. It answers a \code{CertRenewRequest} with a new
+    certificate or a refusal (Section~\ref{sec:renewal}). A message of a
+    kind this version does not know --- one added by a later version ---
+    is ignored (Section~\ref{sec:versioning}). A known message that has
+    no business there, and any frame that cannot be decoded or fails
+    validation, closes the connection, as does the revocation of the
+    machine or the expiry of its certificate, both checked at every
+    message.
   \item The connection ends when either side closes it or an error occurs.
     There is no goodbye message: from the head's point of view a closed
     connection and a silently stalled one look the same, and both are
-    handled by the same timeout (Section~\ref{sec:updown}). In addition,
-    the head closes a connection on which nothing has arrived for
-    \code{heartbeat_timeout_secs}: its node is already reported down, and
-    without this a peer that vanished without closing (power loss, cable
-    pulled) would hold a task and a socket on the head for ever, because
-    the head only reads and TCP never reports the loss.
+    handled by the same timeout (Section~\ref{sec:updown}). Each side also
+    gives up on a connection that has gone quiet: the head closes one on
+    which nothing has arrived for its \code{heartbeat_timeout_secs}, and
+    the worker closes one on which the head has sent nothing for the
+    worker's \code{heartbeat_timeout_secs} (Section~\ref{sec:headgone}).
+    Without these, a peer that vanished without closing (power loss,
+    cable pulled) would hold the connection open until TCP itself gave
+    up, many minutes later.
 \end{enumerate}
 
 Steps 1 to 3 must complete within 10~seconds (\code{HANDSHAKE_TIMEOUT}),
 on both sides, or the connection is dropped. On a local network they take
 milliseconds; the bound stops a peer that connects and then says nothing
-from holding resources on the head indefinitely.
-
-After \code{HelloAck} the head sends nothing more. The worker reads only
-to notice that the connection has closed, and ignores any frame it
-receives without decoding it.
+from holding resources on the head indefinitely. Every later send has a
+time limit too, so that a peer which stops reading cannot block the
+sender for ever.
 
 \subsection{Message reference}
+\label{sec:messages}
 
-Phase~1 has three message types. The head's own heartbeat has the same
-content as \code{Heartbeat} but is recorded in-process, without going
-through the network.
+Protocol version~4 has seven message types (Table~\ref{tab:messages}). The
+head's own heartbeat has the same content as \code{Heartbeat} but is
+recorded in-process, without going through the network.
 
 \begin{table}[htbp]
   \centering
-  \begin{tabular}{L{0.25\textwidth}L{0.13\textwidth}L{0.5\textwidth}}
+  \begin{tabular}{L{0.29\textwidth}L{0.12\textwidth}L{0.47\textwidth}}
     \hline
     Field & Type & Meaning \\
     \hline
     \multicolumn{3}{l}{\emph{Hello} --- worker to head, first frame only} \\
     \hline
-    \code{protocol_version} & \code{u16}
+    \code{protocol_version} & \code{uint32}
       & The sender's \code{PROTOCOL_VERSION}; must equal the head's. \\
-    \code{node_id} & UUID v7
-      & Stable identity from \code{config.toml}. Every heartbeat on this
-        connection is filed under it. \\
     \code{node_name} & string
-      & Human-readable name from \code{config.toml}; display only. \\
-    \code{cert_fingerprint} & string
-      & Reserved for audit logging. The current worker sends an empty
-        string and the head ignores the field. \\
+      & Display name from \code{config.toml}: 1--64 ASCII letters,
+        digits, dots, underscores or hyphens. \\
+    \code{heartbeat_interval_secs} & \code{uint64}
+      & The worker's heartbeat interval; at least 1, and shorter than the
+        head's heartbeat timeout. \\
+    \code{probe} & \code{bool}
+      & True for a trial: the head answers as usual, then closes the
+        connection without counting the machine as connected. \\
     \hline
     \multicolumn{3}{l}{\emph{HelloAck} --- head to worker, reply to Hello} \\
     \hline
-    \code{protocol_version} & \code{u16}
+    \code{protocol_version} & \code{uint32}
       & The head's own version, so a rejected worker can log what was
         expected. \\
     \code{accepted} & \code{bool}
-      & False only on a version mismatch. \\
+      & False if the head refuses the worker; see step~3 above. \\
     \code{reason} & optional string
-      & Explanation for a human reading the logs; not meant for program
-        logic. \\
+      & Explanation for a human reading the logs, at most 256 bytes; not
+        meant for program logic. \\
     \hline
     \multicolumn{3}{l}{\emph{Heartbeat} --- worker to head, on a timer} \\
     \hline
-    \code{node_id} & UUID
-      & Must equal the \code{node_id} of this connection's
-        \code{Hello}. \\
-    \code{cpu_free_pct} & \code{f32}
+    \code{cpu_free_pct} & \code{float}
       & 0 to 100; see Section~\ref{sec:telemetry}. \\
-    \code{mem_total_bytes} & \code{u64} & Physical memory. \\
-    \code{mem_free_bytes} & \code{u64} & Memory available to new work. \\
-    \code{disk_free_bytes} & \code{u64}
+    \code{cpu_count} & \code{uint32}
+      & Number of logical CPUs, at least 1. \\
+    \code{mem_total_bytes} & \code{uint64} & Physical memory. \\
+    \code{mem_free_bytes} & \code{uint64}
+      & Memory available to new work; at most the total. \\
+    \code{disk_free_bytes} & \code{uint64}
       & Free space on the filesystem holding the data directory. \\
-    \code{running_jobs} & list of UUID & Always empty in Phase~1. \\
+    \code{running_jobs} & list of bytes
+      & Job identifiers, 16 bytes each. Always empty in Phase~1; at most
+        1024 entries. \\
     \code{agent_version} & string
-      & Package version of the sending binary. \\
-    \code{timestamp} & system time
-      & The sender's wall clock when sampling. Stored, but neither shown
-        nor used for the timeout. \\
+      & Package version of the sending binary: 1--32 printable ASCII
+        characters. \\
+    \code{timestamp_unix_ms} & \code{uint64}
+      & The sender's wall clock when sampling, in milliseconds since
+        1970. Stored, but neither shown nor used for the timeout. \\
+    \hline
+    \multicolumn{3}{l}{\emph{HeartbeatAck} --- head to worker, reply to
+      every Heartbeat} \\
+    \hline
+    \multicolumn{3}{l}{No fields: its arrival is the information.} \\
+    \hline
+    \multicolumn{3}{l}{\emph{CertRenewRequest} --- worker to head, when its
+      certificate is due} \\
+    \hline
+    \code{public_key} & bytes
+      & Public half of a key pair the worker has just generated: a raw
+        P-256 point (65~bytes; at most 256 accepted). \\
+    \hline
+    \multicolumn{3}{l}{\emph{CertRenewed} --- head to worker, reply to
+      CertRenewRequest} \\
+    \hline
+    \code{cert_der} & bytes
+      & The new certificate, in DER, at most 8~KiB: for the connection's
+        \code{node_id} and the key that was sent. \\
+    \hline
+    \multicolumn{3}{l}{\emph{CertRenewRefused} --- head to worker, instead
+      of CertRenewed} \\
+    \hline
+    \code{reason} & string
+      & As for \code{HelloAck}. The key was not a P-256 point, or a
+        certificate was issued on this connection within the last hour. \\
     \hline
   \end{tabular}
-  \caption{Phase~1 messages.}
+  \caption{Messages of protocol version~4, with their Protocol Buffers
+    types. No message carries a machine identifier; it comes from the
+    certificate.}
   \label{tab:messages}
 \end{table}
 
-\subsection{Versioning}
+\subsection{Versioning and upgrades}
+\label{sec:versioning}
 
-\code{PROTOCOL_VERSION} (currently~1) is incremented on every change to
-\code{Message} that breaks the encoding. Because it is checked during the
-handshake and must match exactly, a version mismatch fails loudly and
-immediately instead of silently misreading bytes on either side.
+Because the messages are Protocol Buffers, most changes need no
+coordination at all:
 
-Adding new variants at the \emph{end} of the enum does not change how the
-existing variants are encoded, so the messages planned for Phases~2
-and~3 can be added without breaking the Phase~1 ones. This compatibility
-is only partial; see Section~\ref{sec:lim-protocol}.
+\begin{itemize}
+  \item \emph{Adding is free.} A new field, or a new message, with a
+    number never used before, changes nothing for machines that have not
+    been upgraded: they skip a field they do not know and ignore a
+    message they do not know. Old and new machines keep working with each
+    other while a new version is installed on them one by one.
+  \item \emph{Nothing is ever reused.} A field number, once used, is never
+    given another meaning, and a field never changes type. A field that
+    is no longer wanted is retired, not recycled.
+\end{itemize}
+
+\code{PROTOCOL_VERSION} (currently~4) is for what those rules cannot
+cover: a change in what existing fields \emph{mean}, or a new version
+that cannot work with machines lacking something it added. It is checked
+during the handshake and must match exactly, so such a release has to be
+installed on every machine together, and a machine that was missed fails
+loudly and immediately instead of misbehaving quietly.
+
+Three things can never change, because they are how machines of
+\emph{different} versions tell each other so: the number of \code{Hello}
+in the envelope, the number of \code{protocol_version} in \code{Hello},
+and the whole of \code{HelloAck}. The head reads the version of a
+\code{Hello} before anything else in it, so a \code{Hello} of another
+version, whose other fields this version might not accept, is still
+answered with ``protocol version mismatch: head=4, node=5''. A test pins
+the bytes.
+
+A worker from before Protocol Buffers --- protocol version~3 or earlier
+--- cannot read any of this. The head recognises such a worker's
+\code{Hello}, which begins with four zero bytes as no Protocol Buffers
+message does, and answers it \emph{in that older encoding}, so that a
+worker missed in the upgrade logs ``protocol version mismatch: head=4,
+node=3'' instead of seeing its connection close for no stated reason.
+
+\paragraph{History.}
+Version~2 took the machine's identity out of the messages
+(\code{node_id}, \code{cert_fingerprint}) and into its certificate, added
+\code{heartbeat_interval_secs} to \code{Hello} and \code{cpu_count} to
+\code{Heartbeat}, and introduced \code{HeartbeatAck}. Version~3 added the
+three certificate-renewal messages. Version~4 is version~3 in Protocol
+Buffers.
 
 \subsection{Local control protocol}
 
 The command-line program and the agent on the same machine talk over a
-Unix-domain socket, \code{clusterd.sock} in the data directory, using
-\code{LocalRequest} and \code{LocalResponse} from \path{ipc.rs}. Framing
-is the same length-delimited kind, with a 4~MiB limit, carrying bincode.
+Unix-domain socket, \code{clusterd.sock} in the data directory, using the
+\code{Request} and \code{Response} messages of
+\path{crates/clusterd-proto/proto/local.proto}. Framing is the same
+length-delimited kind, with a 4~MiB limit, carrying Protocol Buffers.
 It is deliberately a different enum and a different codec instance from
 the cross-machine protocol: this traffic never leaves the machine, so it
-has no versioning or authentication concerns of its own --- access is
-governed by filesystem permissions on the socket. Each connection carries
-exactly one request and one reply, and only the head runs the server.
+needs no authentication of its own --- access is governed by the
+permissions of the socket, which only its owner may use. Each connection
+carries exactly one request and one reply, each side gives the other 5~s
+to complete the exchange, and only the head runs the server.
+
+It does carry a version. The command and the agent are the same program
+but not necessarily the same build: an agent keeps running when the
+executable on disk is replaced. Every frame, in both directions,
+therefore starts with a two-byte version number
+(\code{LOCAL_PROTOCOL_VERSION}, currently~4), and a mismatch is reported
+as ``restart the agent'' instead of being decoded into nonsense.
 
 \begin{table}[htbp]
   \centering
@@ -705,8 +1123,10 @@ exactly one request and one reply, and only the head runs the server.
 \end{table}
 
 A \code{NodeStatus} contains \code{node_id}, \code{node_name}, \code{up},
-\code{last_seen_secs_ago}, the four resource figures, the number of
-running jobs and \code{agent_version}; entries are sorted by name.
+\code{last_seen_secs_ago}, the CPU count, the four resource figures, the
+number of running jobs, \code{agent_version} and the days left on the
+machine's certificate; entries are sorted by name. A reply that would exceed the frame limit is replaced by an error
+saying so.
 
 At start-up the head checks that the socket path fits the operating
 system's limit for Unix sockets (107 bytes on Linux, 103 on macOS) and
@@ -714,7 +1134,8 @@ fails with a clear message otherwise; \code{clusterd init} makes the same
 check before writing anything. It then deletes any file already at the
 socket path, so that a socket left behind by a crash does not prevent it
 from binding. This is safe only because of the data-directory lock: no
-other agent can be serving that socket.
+other agent can be serving that socket. An agent that is stopped removes
+its socket.
 
 % ======================================================================
 \section{Failure detection and recovery}
@@ -757,12 +1178,33 @@ agent is running.
 All retry policy lives in one place, \code{run_worker}. After any
 failure the worker waits and tries again. The wait starts at 1~s and
 doubles after every failed attempt up to 30~s (1, 2, 4, 8, 16, 30, 30,
-\dots~s). If the attempt that just ended had lasted more than 10~s --- that
-is, the connection had been healthy --- the wait first goes back to 1~s.
-Every kind of failure is retried this way: an unreachable head, a
-rejected certificate, a rejected version, missing certificate files, a
-handshake that does not finish within 10~s. The worker never exits on
-its own.
+\dots~s). If the connection that just ended had been established and had
+then lasted at least 10~s --- that is, it had been healthy --- the wait
+first goes back to 1~s. An attempt that never completed its handshake
+does not count, however long it took to fail. Every kind of failure is
+retried this way: an unreachable head, a head that does not answer, a
+rejected certificate, a refusal by the head, a handshake that does not
+finish within 10~s. The exception is at start-up: a worker whose own
+certificate files are missing or unusable stops at once with the reason.
+Once running, a worker never exits on its own.
+
+\subsection{Detecting a head that has gone}
+\label{sec:headgone}
+
+The head answers every heartbeat with \code{HeartbeatAck}. A worker
+records when it last received anything from the head, and if nothing has
+arrived for its own \code{heartbeat_timeout_secs} (15~s by default) it
+closes the connection and reconnects with the usual back-off.
+
+This is what bounds the time a worker takes to notice a head that
+disappeared without closing its connections --- a machine that lost power
+or network, or a process that is frozen. TCP alone does not: the worker
+keeps writing heartbeats into its socket buffer and learns that the
+connection is dead only when TCP gives up retransmitting, about
+15~minutes with Linux defaults. With the default settings a worker now
+notices within 15~s; measured on two machines, a worker noticed a frozen
+head exactly 15~s after it stopped answering
+(Section~\ref{sec:verification}).
 
 \subsection{Restart of the head}
 
@@ -771,8 +1213,9 @@ entry reappears immediately; each worker reappears when it reconnects. If
 only the head \emph{process} stopped, the operating system closes its
 connections, so the workers notice at once and reconnect within their
 back-off delay (at most 30~s after the head is ready). If the head
-\emph{machine} disappeared, the workers can take much longer to notice
-(Section~\ref{sec:lim-availability}).
+\emph{machine} disappeared, the workers notice within their heartbeat
+timeout (Section~\ref{sec:headgone}) and then retry with back-off, so
+they are back within 30~s of the head being reachable again.
 
 % ======================================================================
 \section{Resource figures}
@@ -795,19 +1238,28 @@ difference between two consecutive readings.
         sample, as computed by \code{sysinfo}, clamped to 0--100. Two
         readings are always at least 200~ms apart (the minimum for a
         meaningful figure); the first sample after start-up waits out
-        that interval. \\
+        that interval. If the platform reports no usable figure, 0 is
+        reported: ``nothing free'' is the safe reading for anything that
+        places work by it. \\
+    \code{cpu_count}
+      & Number of logical CPUs, which is what makes the percentage
+        comparable between machines: half of 16 cores is not half of
+        two. \\
     \code{mem_total_bytes}
       & Total physical memory. \\
     \code{mem_free_bytes}
       & \emph{Available} memory (\code{MemAvailable} on Linux): memory
         that can be given to new work without swapping, including
         reclaimable cache. This is the right figure for placement
-        decisions, rather than the kernel's strict ``free'' memory. \\
+        decisions, rather than the kernel's strict ``free'' memory. Never
+        reported above the total. \\
     \code{disk_free_bytes}
-      & Space available on the filesystem whose mount point is the longest
-        prefix of the data-directory path. The path is first resolved to
-        an absolute path without symbolic links, the form in which mount
-        points are given. In Phase~4 this will be the dedicated storage
+      & Space available to an unprivileged process on the filesystem that
+        holds the data directory, as the kernel reports it for that path
+        (\code{statvfs}); 0 if the path cannot be queried. Only that one
+        filesystem is consulted, on a thread of its own, so a network
+        mount elsewhere on the machine that has stopped answering cannot
+        delay a heartbeat. In Phase~4 this will be the dedicated storage
         volume instead. \\
     \code{running_jobs}
       & Always empty until Phase~2. \\
@@ -823,42 +1275,103 @@ difference between two consecutive readings.
 
 \subsection{Command-line interface}
 
-All commands accept the global option \code{--data-dir}; its default is
-\path{./clusterd-data}, relative to the current directory.
+Ordinary use is three commands, all run on the head:
 
 \begin{verbatim}
-clusterd init --node-name N --role head --listen IP:PORT
-clusterd init --node-name N --role worker --head IP:PORT
-clusterd cert issue --name N --out DIR
-clusterd agent run
+clusterd init                 this machine becomes the head
+clusterd join user@host       once for each other machine
 clusterd status
 \end{verbatim}
 
+The complete set:
+
+\begin{verbatim}
+clusterd init [--node-name N] [--listen IP:PORT]
+              [--cert-days D] [--no-service]
+clusterd join [USER@]HOST [--node-name N]
+              [--head-addr HOST:PORT] [--binary PATH]
+              [--no-service] [--ssh-option OPT]...
+clusterd status [--ids]
+clusterd node revoke NODE [--note TEXT]
+clusterd node unrevoke NODE
+clusterd service install | uninstall | status
+clusterd agent run
+clusterd cert issue --name N --out DIR
+                    [--role head] [--node-id ID]
+clusterd init --role worker --head HOST:PORT
+              [--node-name N]
+\end{verbatim}
+
 \begin{description}
-  \item[init (head)]
-    Creates the data directory, writes \code{config.toml} with a new
-    \code{node_id}, creates the cluster CA and the head's own certificate,
-    and prints the next steps. Refuses a directory that is already
-    initialised (it would replace the CA and cut off every worker), and
-    one whose control-socket path would be too long.
-  \item[init (worker)]
-    Writes \code{config.toml} only. The worker's certificate files are
-    copied in afterwards. Refuses a directory that is already
-    initialised.
-  \item[cert issue]
-    Run against the head's data directory. Writes \code{ca.crt},
-    \code{node.crt} and \code{node.key} for a new machine into
-    \code{DIR}, which must not be the head's own data directory.
-  \item[agent run]
-    Runs the agent in the foreground.
+  \item[init]
+    Makes this machine the head of a new cluster: creates the data
+    directory, the cluster CA and the head's own certificate with a new
+    \code{node_id}, writes \code{config.toml}, and installs and starts
+    the agent as a service. With no options the head is named after the
+    machine and listens on every address, port 7700. \code{--cert-days}
+    sets how long the cluster's machine certificates are valid (90 by
+    default; it can be changed later in \code{config.toml}).
+    \code{--no-service} leaves the agent to be started by hand. Refuses a
+    directory that is already initialised (it would replace the CA and
+    cut off every worker), and one whose control-socket path would be too
+    long.
+  \item[join]
+    Adds another machine as a worker (Section~\ref{sec:join}). The
+    defaults --- the machine's host name as its name, the address its SSH
+    connection comes from as the head's address --- can be overridden.
+    \code{--binary} gives an executable for a machine of another kind
+    than the head. \code{--ssh-option} passes an option to \code{ssh},
+    such as \code{Port=2222}; anything in the operator's SSH
+    configuration applies as well.
   \item[status]
     Run on the head. Prints one line per known machine with the columns
-    NAME, UP, CPU FREE, MEM TOTAL, MEM FREE, DISK FREE, JOBS, VERSION and
-    LAST SEEN.
+    NAME, UP, CPUS, CPU FREE, MEM TOTAL, MEM FREE, DISK FREE, JOBS,
+    VERSION, CERT (days until the machine's certificate expires) and
+    LAST SEEN; \code{--ids} adds each machine's \code{node_id}. Run on a
+    worker, it says so and names the head.
+  \item[node revoke, node unrevoke]
+    Run on the head. \code{revoke} shuts a machine out
+    (Section~\ref{sec:revocation}); \code{unrevoke} lets it back in.
+    \code{NODE} is a \code{node_id}, or the name \code{status} shows,
+    which is looked up through the running head agent. A name shared by
+    several machines is refused, with their identifiers. The head cannot
+    revoke itself.
+  \item[service]
+    \code{install} copies the running executable to
+    \path{~/.local/bin/clusterd}, writes the systemd user unit, enables
+    and (re)starts it, and switches lingering on so that it starts at
+    boot. Run again from a newer executable, it puts that version into
+    service. \code{uninstall} stops and removes the service and leaves
+    the data directory alone. \code{status} says whether it is running.
+    \code{init} and \code{join} call \code{install} themselves.
+  \item[agent run]
+    Runs the agent in the foreground until it is interrupted or
+    terminated. This is what the service runs.
+  \item[cert issue, init --role worker]
+    The parts of \code{join} done by hand, for a machine the head cannot
+    reach over SSH. \code{cert issue}, run on the head, writes
+    \code{ca.crt}, \code{node.crt} and \code{node.key} for a machine into
+    \code{DIR} and prints the \code{node_id} it put in the certificate;
+    \code{--node-id} reuses an existing identifier, and \code{--role
+    head} issues a head certificate, for replacing the head's own without
+    creating a new CA. \code{init --role worker}, run on the worker,
+    writes its \code{config.toml}; the three files are then copied into
+    its data directory.
 \end{description}
 
-Addresses are parsed as a numeric IP address and port; host names are not
-accepted.
+Every command takes \code{--data-dir}, or the environment variable
+\code{CLUSTERD_DATA_DIR}, to keep a machine's files somewhere other than
+the default, \path{~/.local/share/clusterd}. With the default, no command
+needs the option.
+
+\code{init} checks every argument and generates every key before it
+writes anything, and removes what it wrote if writing fails half-way, so
+a failed \code{init} never leaves a directory that the next one refuses
+as already initialised. A name must consist of 1--64 ASCII letters,
+digits, dots, underscores and hyphens. \code{--listen} takes a numeric
+address and port; \code{--head} and \code{--head-addr} take either that
+or a host name and port, the name being resolved each time the worker
+connects.
 
 \subsection{Data directory}
 
@@ -869,28 +1382,34 @@ accepted.
     File & Present on & Content \\
     \hline
     \code{config.toml} & every machine
-      & Role, \code{node_id}, name, address, heartbeat timing \\
+      & Name, role, address, heartbeat timing \\
     \code{ca.crt} & every machine & Cluster CA certificate \\
     \code{ca.key} & head only & Cluster CA private key, mode \code{0600} \\
     \code{node.crt} & every machine
-      & This machine's certificate, signed by the cluster CA \\
+      & This machine's certificate, signed by the cluster CA; carries its
+        \code{node_id} and its role \\
     \code{node.key} & every machine
       & This machine's private key, mode \code{0600} \\
     \code{clusterd.sock} & head only
-      & Local control socket, created while the agent runs \\
+      & Local control socket, mode \code{0600}; exists while the agent
+        runs \\
     \code{clusterd.lock} & every machine
       & Locked by the running agent, so that only one agent at a time uses
         the directory \\
+    \code{revoked} & head only
+      & The machines the head refuses, one \code{node_id} per line with
+        a note; exists once a machine has been revoked \\
     \hline
   \end{tabular}
-  \caption{Files in the data directory.}
+  \caption{Files in the data directory, \texttt{\textasciitilde/.local/share/clusterd}
+    by default, which \texttt{init} and \texttt{join} create with mode
+    \texttt{0700}.}
   \label{tab:datadir}
 \end{table}
 
 A worker's \code{config.toml} looks like this:
 
 \begin{verbatim}
-node_id = "01a1b7cc-1e8a-7d92-9525-907b9c27ba73"
 node_name = "worker-1"
 role = "worker"
 head_addr = "192.168.1.10:7700"
@@ -898,29 +1417,41 @@ heartbeat_interval_secs = 3
 heartbeat_timeout_secs = 15
 \end{verbatim}
 
-A head has \code{listen_addr} instead of \code{head_addr}. The file is
-validated whenever it is loaded: the interval must be at least 1~s and
-the timeout greater than the interval. The interval is used by the
-machine that sends heartbeats; the timeout is used only by the head, so
-keep the head's timeout well above every worker's interval. Once systemd
-packaging exists (Phase~3), the data directory should move to
-\path{/var/lib/clusterd}.
+A head has \code{listen_addr} instead of \code{head_addr}, and
+\code{cert_validity_days} (90 unless \code{init} was told otherwise): how
+long the certificates it issues and renews are valid, between 1 and 3650
+days. A cluster whose machines are routinely switched off for months may
+want more than the default, since a machine can be away for two thirds
+of this without help. The file is validated whenever it is loaded: the name must be acceptable, the
+interval at least 1~s and the timeout greater than the interval. The
+interval is how often the machine heartbeats. The timeout is how long it
+waits for the other side before giving up on it: on the head, how long
+without a heartbeat before a machine is reported down; on a worker, how
+long without an answer before it reconnects. The head refuses a worker
+whose interval is not shorter than the head's timeout. A
+\code{node_id} line left by an earlier version is ignored.
 
 \subsection{Logs}
 
 The log level is set with the \code{RUST_LOG} environment variable
-(default \code{info}). On Linux, if the systemd journal is reachable ---
-which is the case on any systemd distribution, including in an interactive
-SSH session --- logs go \emph{only} to the journal, under the name of the
-executable:
+(default \code{info}). Logs go where someone will look for them:
 
+\begin{itemize}
+  \item started by hand in a terminal, to that terminal (standard error);
+  \item otherwise --- as a service, which is the normal case, or with its
+    output redirected --- to the systemd journal on Linux, under the name
+    of the executable:
 \begin{verbatim}
 journalctl -t clusterd -f
 \end{verbatim}
+  \item and to standard error where there is no journal (macOS,
+    containers).
+\end{itemize}
 
-Elsewhere (macOS, containers without a journal) logs go to standard
-error. Command output, such as the status table, always goes to standard
-output.
+Command output, such as the status table, always goes to standard output.
+Every log line states its cause and the address or name concerned in the
+message text itself, because the journal's ordinary view shows nothing
+else.
 
 \subsection{Local smoke test}
 
@@ -928,162 +1459,235 @@ output.
 one machine. It builds the debug binary, creates fresh data directories
 under \path{data/smoke-test} in the repository, starts a head on
 \code{127.0.0.1:17700} and two workers as separate processes, waits 5~s
-and prints \code{status} (all three up), stops one worker, waits 17~s and
-prints \code{status} again (that worker \code{DOWN}, the others up). It
-proves the logic, not real networking between hosts.
+and prints \code{status} (all three up), asks a worker for its
+\code{status} (it points to the head), stops one worker, waits 17~s and
+prints \code{status} again (that worker \code{DOWN}, the others up),
+revokes the other worker and checks that it is gone, and finally stops
+the head and checks that its control socket is gone. Each agent's log
+goes to a file next to its data directory. Everything in it is done by
+hand on purpose --- explicit data directories, certificates copied as
+files, agents as plain processes --- so that it runs anywhere and
+installs nothing. It proves the logic, not real networking between hosts.
 
 \subsection{Deploying on real machines}
 
-The smoke test and the automated integration test prove the logic. Only
-separate hosts prove that real TCP, real TLS between different machines
-and real \code{sysinfo} readings on Ubuntu behave as expected. The
-procedure below uses Ubuntu Server virtual machines.
-
-\paragraph{Building the binary.}
-The development Mac has no Linux cross-compilation toolchain: ring, the
+\paragraph{1. Build the executable.}
+The development Mac has no Linux cross-compilation toolchain: aws-lc, the
 crypto backend, needs a C cross-compiler for Linux, and getting one that
 matches the target machines' C library is a project of its own. The
-reliable path is to build natively on one of the Ubuntu machines and copy
-the resulting executable to the others. Any machine can serve as build
-machine, including the head.
-
-\paragraph{1. Copy the source to the build machine.} From the Mac:
+reliable path is to build natively on one of the Linux machines; the one
+that will be the head is the obvious choice. Copy the source there, from
+the root directory of the repository:
 \begin{verbatim}
-cd /Users/paul/myFiles/PROJECTS/PRIO01_Minimal_Distibuted_System
 rsync -avz --exclude target --exclude data --exclude log \
-  ./ <user>@<build-vm-ip>:~/clusterd/
+  --exclude .git ./ <user>@<head>:~/clusterd-src/
 \end{verbatim}
-Pushing the repository to a Git remote and cloning it on the machine
-works equally well.
-
-\paragraph{2. Install Rust and a C toolchain on the build machine.}
+and on that machine install Rust and build:
 \begin{verbatim}
-ssh <user>@<build-vm-ip>
-sudo apt update && sudo apt install -y build-essential pkg-config
+sudo apt update && sudo apt install -y build-essential
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y
 source "$HOME/.cargo/env"
+cd ~/clusterd-src && cargo build --release
 \end{verbatim}
+The code needs Rust~1.89 or newer, which \code{rustup} provides; the
+compiler packaged by Ubuntu~24.04 is too old. If the machine already has a
+C compiler, the \code{apt} line can be skipped. Nothing else has to be
+installed, and nothing at all on the other machines:
+\path{target/release/clusterd} is the one file everything needs.
 
-\paragraph{3. Build the release binary.}
+\paragraph{2. Create the cluster.} On the head:
 \begin{verbatim}
-cd ~/clusterd
-cargo build --release -p clusterd
-ls -la target/release/clusterd
+~/clusterd-src/target/release/clusterd init
 \end{verbatim}
-\path{target/release/clusterd} is the only file the other machines need.
+This creates the cluster, installs the executable as
+\path{~/.local/bin/clusterd}, and starts the head's agent as a service.
+From here on the command is just \code{clusterd}. If the head has a
+firewall, let the workers in, for instance with
+\code{sudo ufw allow 7700/tcp}: clusterd does not manage the firewall.
 
-\paragraph{4. Copy the binary to every other machine.}
+\paragraph{3. Add each machine.} Still on the head, once per machine:
 \begin{verbatim}
-for host in <worker-vm-1-ip> <worker-vm-2-ip>; do
-  scp target/release/clusterd <user>@$host:~/clusterd
-done
+clusterd join <user>@<worker-1>
+clusterd join <user>@<worker-2>
 \end{verbatim}
-No Rust toolchain is needed on the workers.
+Each prints what it does and ends, when all is well, with the new machine
+up (Section~\ref{sec:join}). If a machine is of another kind than the head
+--- another processor architecture --- \code{join} says so; build clusterd
+on a machine of that kind and pass that executable with \code{--binary}.
 
-\paragraph{5. Set up the head.} On the machine chosen as head:
+\paragraph{4. Look at the cluster.}
 \begin{verbatim}
-./clusterd --data-dir ~/clusterd-data init \
-  --node-name head-1 --role head --listen 0.0.0.0:7700
-\end{verbatim}
-This creates the cluster CA and the head's certificate. Note the head's
-IP address; workers need it. If \code{ufw} is active, open the port with
-\code{sudo ufw allow 7700/tcp}.
-
-\paragraph{6. Issue a certificate for each worker.} Still on the head:
-\begin{verbatim}
-./clusterd --data-dir ~/clusterd-data cert issue \
-  --name worker-1 --out ~/worker-1-certs
-./clusterd --data-dir ~/clusterd-data cert issue \
-  --name worker-2 --out ~/worker-2-certs
-scp ~/worker-1-certs/* <user>@<worker-vm-1-ip>:~/worker-1-certs/
-scp ~/worker-2-certs/* <user>@<worker-vm-2-ip>:~/worker-2-certs/
-\end{verbatim}
-
-\paragraph{7. Set up each worker.} On each worker, with its own name and
-directory:
-\begin{verbatim}
-./clusterd --data-dir ~/clusterd-data init \
-  --node-name worker-1 --role worker --head <head-vm-ip>:7700
-cp ~/worker-1-certs/* ~/clusterd-data/
-\end{verbatim}
-Run \code{init} on each machine itself, after any cloning of virtual
-machines; a copied data directory duplicates the \code{node_id}
-(Section~\ref{sec:lim-availability}).
-
-\paragraph{8. Start the agents.} Until Phase~3 installs systemd services,
-run the agents under \code{tmux} or \code{screen} so they survive the
-end of the SSH session. On the head and on every worker:
-\begin{verbatim}
-RUST_LOG=info ./clusterd --data-dir ~/clusterd-data agent run
-\end{verbatim}
-The terminal stays silent: logs go to the journal. Follow them from a
-second session with \code{journalctl -t clusterd -f}.
-
-\paragraph{9. Check the pool from the head.} In another session on the
-head:
-\begin{verbatim}
-./clusterd --data-dir ~/clusterd-data status
+clusterd status
 \end{verbatim}
 Every machine should be listed as up, with live figures.
 
-\paragraph{10. Check down detection.} Stop the agent on one worker
-(Ctrl-C or \code{kill}), wait about 15~s, and run \code{status} again on
-the head. That worker should be \code{DOWN}; the others stay up.
+\paragraph{Day to day.}
+There is nothing to look after: agents restart if they stop and start at
+boot, certificates renew, workers reconnect. Logs are in the journal on
+each machine (\code{journalctl -t clusterd -f}). To check down detection,
+stop a worker's agent (\code{systemctl --user stop clusterd} on it), wait
+about 15~s, and \code{status} shows it \code{DOWN}.
+
+\paragraph{Removing a machine.} On the head:
+\begin{verbatim}
+clusterd node revoke worker-2
+\end{verbatim}
+The head refuses that machine from then on, closes its connection within
+a few seconds and drops it from \code{status}. To stop running clusterd
+on a machine without shutting it out, \code{clusterd service uninstall}
+there.
+
+\paragraph{Repairing a machine.}
+\code{clusterd join} it again. This is what to do for a worker whose
+certificate expired while it was switched off, or whose files were lost;
+it keeps its identity.
+
+\paragraph{Upgrading.}
+Build the new version. On the head, run \code{service install} from the
+new executable, which replaces the installed one and restarts the agent;
+then \code{clusterd join} each worker again, which does the same there.
+Machines can be upgraded one at a time and keep working with each other
+meanwhile, unless the new version has a different protocol version
+(Section~\ref{sec:versioning}); then they must all be done before the
+cluster is whole again, and those not yet done say why in their logs.
+
+\paragraph{Upgrading from before this revision.}
+Protocol version~4 cannot talk to earlier ones. Install the new
+executable on the head with \code{service install}, then \code{join}
+every worker again. Workers set up by the first version of clusterd
+(without a \code{node_id} in their certificate) get a new identity;
+others keep theirs. A head set up by the first version needs a new
+certificate first: \code{cert issue --role head --name <name> --out
+<dir>}, then copy that directory's \code{node.crt} and \code{node.key}
+over the head's own.
+
+\paragraph{By hand.}
+For a machine the head cannot reach over SSH, the steps of \code{join}
+can be done by hand. On the head:
+\begin{verbatim}
+clusterd cert issue --name worker-1 --out ~/worker-1-certs
+scp -r ~/worker-1-certs <user>@<worker-1>:~/
+\end{verbatim}
+and on the worker, with the executable copied there:
+\begin{verbatim}
+./clusterd init --role worker --node-name worker-1 \
+  --head <head>:7700
+cp ~/worker-1-certs/* ~/.local/share/clusterd/
+./clusterd service install
+\end{verbatim}
+Give every machine its own certificate: two machines started with the
+same one are one machine to the head
+(Section~\ref{sec:lim-availability}).
 
 \subsection{Troubleshooting}
 
+\code{join} and the agents say what is wrong and usually what to do about
+it. The common cases:
+
 \begin{itemize}
-  \item \textbf{No log output at all.}
-    On Linux the logs are in the journal: \code{journalctl -t clusterd}.
+  \item \textbf{join: ``this head cannot be joined at \dots: handshake not
+    completed'', or a worker's log shows ``handshake not completed within
+    10s''.}
+    The head's firewall drops the connection. Open the head's port; the
+    worker then joins by itself.
+  \item \textbf{join: ``this head cannot be joined at \dots: Connection
+    refused''.}
+    Nothing answers at that address. If the head has several addresses,
+    \code{join} again with \code{--head-addr}.
+  \item \textbf{join: ``\dots is a linux aarch64 machine and this head is
+    linux x86\_64''.}
+    The head's executable does not run there; pass one that does with
+    \code{--binary}.
+  \item \textbf{join: the executable ``does not run there as expected'',
+    with a message about GLIBC.}
+    That machine's C library is older than the one the executable was
+    built with. Build on the oldest machine.
+  \item \textbf{join: ``no agent could be started on it as a service''.}
+    The machine has no systemd, or none for that user. It is set up all
+    the same; start the agent there with
+    \code{~/.local/bin/clusterd agent run}.
+  \item \textbf{``will not start at boot until someone logs in''.}
+    The machine does not let that user keep services running while
+    logged out. Once, with root:
+    \code{sudo loginctl enable-linger <user>}.
+  \item \textbf{No log output.}
+    An agent that was not started from a terminal logs to the journal:
+    \code{journalctl -t clusterd}.
   \item \textbf{status fails with ``is clusterd agent run running on this
     host?''.}
-    Either the agent is not running on this machine; or \code{--data-dir}
-    differs from the one the agent was started with; or this is a worker
-    (only the head serves \code{status}).
+    The agent is not running on this machine:
+    \code{clusterd service status} says more.
+  \item \textbf{status says ``is a worker''.}
+    Only the head keeps the pool's status; run it there.
+  \item \textbf{status says the agent ``is a different version of
+    clusterd''.}
+    The executable was replaced while the agent kept running.
+    \code{clusterd service install} restarts it.
   \item \textbf{``another clusterd agent is already running''.}
-    An agent is already using this data directory; stop it first. (Two
-    agents on one data directory would share one identity.)
-  \item \textbf{A worker never appears in the status.}
-    Check that the head's firewall accepts TCP on the \code{--listen}
-    port, and that the worker can reach the head: run
-    \code{nc -zv <head-vm-ip> 7700} on the worker. Then read the worker's
-    log.
+    An agent is already using this data directory --- normally the
+    service. (Two agents on one data directory would be one machine twice
+    over.)
+  \item \textbf{``Connection refused'' in a worker's log.}
+    Nothing listens at the head's address: check that the head's agent is
+    running.
   \item \textbf{``invalid peer certificate'' or ``received fatal alert''
     in the logs.}
-    The two sides do not trust the same CA. Check that \code{ca.crt},
-    \code{node.crt} and \code{node.key} in the worker's data directory are
-    the files \code{cert issue} produced on \emph{this} cluster's head.
-  \item \textbf{``head rejected connection: protocol version mismatch''.}
-    Head and worker run binaries with different protocol versions; copy
-    the same binary everywhere.
+    The two sides do not trust the same CA: the worker belongs to another
+    cluster, or the head was re-initialised. \code{join} the worker
+    again.
+  \item \textbf{``head rejected connection: \dots''.}
+    The head says why: a different protocol version (upgrade that
+    machine), a name it does not accept, a heartbeat interval that is not
+    shorter than the head's heartbeat timeout, or that the machine has
+    been revoked.
+  \item \textbf{``certificate expired'', or ``Expired'' in a log.}
+    A machine was switched off for so long that its certificate ran out.
+    \code{join} it again. Check the machine's clock as well: a
+    certificate looks expired, or not valid yet, to a machine whose date
+    is wrong.
+  \item \textbf{The head does not start: ``the cluster CA certificate
+    expired''.}
+    After ten years. The cluster has to be created again
+    (Section~\ref{sec:lim-security}).
+  \item \textbf{A machine keeps dropping out, and the head logs ``connected
+    again while its earlier connection was still open''.}
+    Two machines are running with the same certificate, typically after
+    a disk was cloned. On one of them, delete
+    \path{~/.local/share/clusterd} and \code{join} it again.
   \item \textbf{``already initialised''.}
     \code{init} refuses to replace an existing identity. To really start
     over on that machine, delete its data directory first. On the head
-    this creates a new CA, and every worker then needs a new
-    certificate.
-  \item \textbf{A removed or re-initialised machine is still listed as
-    DOWN.}
-    The node table never forgets an entry
-    (Section~\ref{sec:lim-availability}). Restart the head agent to
-    clear it.
+    this creates a new CA, and every worker then has to be joined again.
+  \item \textbf{A machine that is gone is still listed as DOWN.}
+    Revoke it (\code{clusterd node revoke}); that also removes the row.
+    Otherwise the row stays until the head agent restarts
+    (Section~\ref{sec:lim-availability}).
 \end{itemize}
 
 % ======================================================================
 \section{Verification}
+\label{sec:verification}
 % ======================================================================
 
-As of 7~November~2026, the following commands all succeed cleanly:
+As of 19~December~2026, the following commands all succeed cleanly, on
+the macOS development machine and natively on Ubuntu~24.04 (aarch64, a
+Raspberry~Pi):
 
 \begin{itemize}
   \item \code{cargo build --workspace};
-  \item \code{cargo test --workspace}: 50 tests, all passing;
-  \item \code{cargo clippy --workspace --all-targets}: no warnings;
-  \item \code{cargo fmt --all -- --check}: no differences.
+  \item \code{cargo test --workspace}: 207 tests, all passing;
+  \item \code{cargo clippy --workspace --all-targets -- -D warnings}: no
+    warnings (macOS);
+  \item \code{cargo fmt --all -- --check}: no differences (macOS);
+  \item \code{cargo audit}: no known vulnerability and no notice of any
+    kind in any dependency. bincode, which had one, is gone;
+  \item \code{cargo +1.89 check --workspace --all-targets --locked}: the
+    declared minimum Rust version builds everything.
 \end{itemize}
 
-The repository has no continuous-integration configuration; these
-commands are run by hand.
+\path{.github/workflows/ci.yml} runs the same checks, on Linux, on every
+push and pull request, and once a week. It has not run yet.
 
 \begin{table}[htbp]
   \centering
@@ -1091,45 +1695,224 @@ commands are run by hand.
     \hline
     Suite & Tests & What it covers \\
     \hline
-    \code{clusterd-proto} unit & 9
-      & Round trip of every variant; rejection of every truncation of a
-        heartbeat, of garbage, of empty input and of oversized input;
-        framed round trip over an in-memory stream; rejection of an
-        oversized length prefix by the codec; readable error messages;
-        property-based test that decoding arbitrary bytes never
-        panics. \\
-    \code{clusterd-core} unit & 34
-      & Configuration round trip and validation, including heartbeat
-        timing; full cause chains in error messages; CA and certificate
-        generation, and that rustls can load the result; private keys
-        written with mode \code{0600}, also over an existing wider file;
-        building matching server and client TLS configurations; readable
-        errors for missing or empty PEM files; node-table up/down at and
-        past the timeout boundary, reset by a later heartbeat, sorting;
-        resource figures within range, with a relative data directory,
-        and a real CPU reading in the first sample; control-socket path
-        limit and replacement of a stale socket file. \\
-    \code{clusterd} unit & 4
-      & \code{init} refuses an initialised directory and a too-long
-        socket path; \code{cert issue} refuses the head's data directory
-        and writes its three files elsewhere. \\
-    Integration (\path{tests/integration.rs}) & 3
-      & Over real localhost TCP and TLS, with a 1~s interval and 2~s
-        timeout: a worker joins and both are up, then is stopped and flips
-        to down while the head stays up; a second agent on the same data
-        directory is refused while the first keeps serving status; the
-        head closes a connection that goes silent after the
-        handshake. \\
+    \code{clusterd-proto} unit & 28
+      & Round trip of every message; rejection of every truncation of a
+        heartbeat, of garbage, of oversized input and of a length prefix
+        larger than the frame; a message with its fields missing is
+        invalid, not filled in; the rules for names, version strings,
+        figures, reasons, keys and certificates; a field or a message
+        added by a later version is skipped; the handshake's bytes, which
+        are frozen; a worker of the old encoding is recognised and
+        answered in it; the trial flag of \code{Hello}; framing over an
+        in-memory stream; four property-based tests of the decoder
+        (Section~\ref{sec:identity}). \\
+    \code{clusterd-core} unit & 107
+      & Configuration round trip and validation; cause chains in error
+        messages; CA and certificate generation, the identifier, role and
+        validity in each certificate, certificates for a key held
+        elsewhere, and refusal of anything but a real P-256 key; when
+        renewal falls due; replacement of a certificate on disk
+        interrupted at every step; TLS handshakes showing that head and
+        worker accept each other with the post-quantum exchange, that a
+        peer offering only a classical exchange is refused either way
+        round, that a worker's certificate cannot pose as the head and
+        the reverse, and that certificates of another cluster, expired
+        or not yet valid are refused; a worker's checks on a renewed
+        certificate, each kind of unsuitable one leaving the current one
+        untouched; the list of revoked machines, including hand-edited
+        and broken files; node-table up/down, days left on a certificate,
+        removal; resource figures; the control socket's path limit,
+        permissions, removal, version check, oversized replies and
+        requests added by a later version; the back-off rule; one
+        connection per machine; the enrolment exchange: a new machine
+        becomes a worker the head accepts, a worker enrolled again keeps
+        its identity and settings, a head cannot be enrolled, a worker
+        cannot enrol others, a revoked machine stays out, the private key
+        is in nothing that travels, and an answer that does not match the
+        request writes nothing. \\
+    \code{clusterd} unit & 38
+      & \code{init} for both roles and with no options at all, its
+        refusals with nothing written, its clean-up after a failure
+        half-way, directory and key permissions, the certificate lifetime
+        it sets; \code{cert issue} and its refusals; \code{node revoke}
+        and \code{unrevoke}; \code{status} on a worker; the status table;
+        the command line itself; for \code{join}, reading what the other
+        machine reports, comparing platforms, naming a worker after its
+        host, what may be passed to the remote shell, and that a host
+        cannot be mistaken for an option of \code{ssh}, and how a failed
+        trial handshake is explained; the service's unit file. \\
+    \code{clusterd} \code{join} (\path{tests/join.rs}) & 6
+      & \code{clusterd join} with the real executable on both sides and a
+        stand-in for \code{ssh} that runs the other machine's half on the
+        same machine under another home directory: a bare machine gets
+        the executable and a complete, private identity, and an agent
+        started from it connects to a real head; joining again keeps the
+        machine the same machine, with a new key; a host that cannot be
+        reached, a machine that is itself a head, a name the cluster does
+        not accept and a revoked machine are each refused with the reason
+        and without touching the other machine; \code{join} from a worker
+        is refused; a machine that cannot get through to the head is told
+        whether it looks like a firewall or a wrong address. The service
+        step is left out. \\
+    Integration (\path{tests/integration.rs}) & 28
+      & Over real localhost TCP and TLS. \emph{Real agents:} a worker
+        joins by host name, is stopped and flips to down; a second agent
+        on the same data directory is refused; a worker rejoins after the
+        head restarts; a worker without certificate files stops at once;
+        a worker gives up on a head that stops answering and reconnects;
+        a worker renews its certificate by itself, with a new key, and
+        remains the same machine; the head renews its own certificate at
+        start, also after it had expired; a head whose CA has expired, or
+        whose list of revoked machines cannot be read, does not start.
+        \emph{The real head against hand-driven peers:} it answers every
+        heartbeat; closes a silent connection; drops a peer that never
+        starts the handshake; refuses connections beyond its limit and
+        recovers; answers a \code{Hello} of another protocol version
+        with the reason, and one in the old encoding in that encoding;
+        ignores a message of a kind added later and carries on; refuses
+        unacceptable names while \code{status} keeps working; records no heartbeat with impossible figures; takes
+        identity from the certificate; replaces a machine's older
+        connection with its newer one; refuses a certificate without an
+        identifier, an expired one, and a worker whose interval cannot
+        satisfy its timeout; renews for the connected machine only,
+        checks the key and will not be kept busy; drops and refuses a
+        revoked machine, across a restart too, until it is let back
+        in. \emph{The trial handshake:} refused, swallowed, accepted
+        and turned down by the head are told apart, and it leaves the
+        machine's own connection alone. \\
     \hline
   \end{tabular}
   \caption{Automated tests.}
   \label{tab:tests}
 \end{table}
 
-In addition, \path{bin/dev-smoke-test.sh} demonstrates the same scenario
-with three processes on one machine, and the procedure of the previous
-section validates it on separate machines. The gaps in this coverage are
-listed in Section~\ref{sec:lim-testing}.
+In addition, \path{bin/dev-smoke-test.sh} demonstrates the basic scenario
+with three processes on one machine, including a revocation.
+
+\paragraph{On two machines.}
+On 18~December~2026 the release binary was built natively on a
+Raspberry~Pi running Ubuntu~24.04 (aarch64) and run there as head with
+one worker, with a second worker on the macOS development machine. There
+were two runs. In the first, the Pi's firewall admitted only SSH, so the
+second worker reached the head through an SSH tunnel; TLS still ran end
+to end between the two agents, which is possible because the head is
+recognised by its certificate and not by its address. In the second, with
+the port opened, the worker connected directly over the local network,
+addressing the head by host name. Observed in the first run:
+
+\begin{itemize}
+  \item all three machines up, with plausible figures on Linux (on macOS,
+    \code{MEM FREE} read~0 or a few hundred megabytes on a machine with
+    gigabytes available);
+  \item a stopped worker reported \code{DOWN} after the timeout, and the
+    same row up again after a restart;
+  \item with the head process frozen (\code{SIGSTOP}), so that its
+    connections stayed open but nothing answered, both workers reported
+    ``the head has not answered for 15s'' exactly 15~s later, then waited
+    1, 2 and 4~s between attempts, and rejoined in the second the head
+    was resumed;
+  \item before the tunnel was set up, the worker facing the firewalled
+    port waited 1, 2, 4, 8 and 16~s between attempts;
+  \item a copy of the worker's data directory, started alongside it, made
+    the head log ``connected again while its earlier connection was still
+    open'' while \code{status} kept showing one row;
+  \item agents not started from a terminal logged to the journal, with
+    their causes readable in its ordinary view; stopping the head removed
+    its control socket.
+\end{itemize}
+
+And in the second, with the certificates of the head and of the remote
+worker deliberately dated 40~days into the past:
+
+\begin{itemize}
+  \item each worker logged ``key exchange: X25519MLKEM768'' on
+    connecting, across the two machines and operating systems;
+  \item the head renewed its own certificate when it started;
+  \item the remote worker connected, was issued a new certificate,
+    replaced its files (a different key, a later expiry) and reconnected,
+    all within the same second, and remained the same row, now with 89
+    days on its certificate;
+  \item \code{clusterd node revoke} with the worker's name, run on the
+    head, removed the worker from \code{status} within six seconds, and
+    its log read ``head rejected connection: this node has been revoked
+    on the head''; \code{node unrevoke} had it back two seconds later;
+  \item a worker started with a certificate that had expired ten days
+    earlier logged the date, the reason and the command that gives it a
+    new one, and was refused by the head with ``certificate expired''.
+\end{itemize}
+
+Both were single runs by hand, with the code as it stood on 18~December.
+
+\paragraph{Joining, and the service, on two machines.}
+On 19~December, with Protocol Buffers, \code{join} and the service in
+place, the same two machines were used the other way round and then the
+first way again, each time over the local network without a tunnel.
+
+\emph{The Mac as head, the Pi joined to it} with \code{clusterd join
+paul@pi --binary} and the executable built on the Pi, since the two are
+different kinds of machine (without \code{--binary}, \code{join} said so
+and stopped). Over a real SSH connection, \code{join} identified the Pi,
+named the worker after its host name, took the head's address from the
+SSH connection, copied the executable and checked that it ran, enrolled
+the machine with a private data directory and key, installed and started
+the agent as a systemd user service with lingering switched on, and
+reported the worker up, in three to five seconds. Then:
+
+\begin{itemize}
+  \item on the first attempt the Pi's connections opened and then got no
+    answer for about two minutes --- in all likelihood held by the Mac's
+    application firewall, which was switched on --- and then all went
+    through at once. \code{join} had given up after its 30~s; the Pi,
+    whose agent had kept trying as a service, joined by itself;
+  \item joining again kept the Pi's \code{node_id} and gave it a new key;
+  \item with the head's agent still an older build than the worker's ---
+    one that did not know the trial flag added that day --- the two
+    worked together, which is the upgrade of one machine at a time that
+    Protocol Buffers was adopted for;
+  \item restarting the head's agent, the worker was back by itself;
+  \item killing the worker's agent outright (\code{kill -9}), systemd had
+    a new one running within ten seconds and the worker was up again.
+\end{itemize}
+
+\emph{The Pi as head}, created with \code{clusterd init} and nothing
+else but the port. The service was running at once; \code{clusterd
+status} and the other commands needed no options. The Mac, which the Pi
+cannot reach over SSH, was set up as a worker by hand and connected by
+host name, with the post-quantum key exchange. Killing the head's agent
+outright, systemd restarted it and the worker reconnected, waiting 4 and
+then 8~s between attempts. \code{node revoke} by name removed the worker
+within five seconds. \code{service uninstall} stopped and removed the
+service.
+
+This run found three defects, which were fixed during it and are recorded
+in Section~\ref{sec:defects}. It did not cover everything:
+
+\begin{itemize}
+  \item the Pi was not rebooted, so that the service starts at boot rests
+    on systemd reporting it enabled and lingering switched on, not on
+    having seen it;
+  \item \code{join} copying the head's \emph{own} executable, the case of
+    two machines of the same kind, was exercised only by the automated
+    test with its stand-in for \code{ssh}, since the two machines at
+    hand differ;
+  \item no password was typed: the SSH connection used a key.
+\end{itemize}
+
+None of these runs is repeated automatically. The remaining gaps in the
+coverage are listed in Section~\ref{sec:lim-testing}.
+
+\paragraph{What the agent costs.}
+Measured on the Raspberry~Pi during the second run, with the release
+build: the executable is 4.7~MB; the head agent with two workers
+connected held 5.9~MB of memory and a worker 5.5~MB; over one minute the
+head used 0.01~s of processor time (0.02\% of one core) and the worker
+less than could be measured; \code{clusterd status} answered in under
+10~ms. A worker on the other machine was connected 0.3~s after its
+process started, name resolution, TCP, the post-quantum TLS handshake and
+the \code{Hello} exchange included. These are figures for an idle pool of
+three machines, which is all Phase~1 can be; they say that the agent
+leaves the machines' capacity to the jobs, not how the head behaves with
+many machines or under load, which has not been measured.
 
 % ======================================================================
 \section{Limitations}
@@ -1138,7 +1921,8 @@ listed in Section~\ref{sec:lim-testing}.
 
 This section lists what the current design does not do or does poorly.
 For each item it states the consequence and what would address it.
-Plain bugs found while writing this document have been fixed; they are
+Defects that have been fixed, and limitations that were listed here in
+the first version of this document and have since been removed, are
 recorded in Section~\ref{sec:defects}.
 
 \subsection{Scope of Phase 1}
@@ -1148,22 +1932,45 @@ Phase~1 observes the pool; it does not use it. No job can be submitted,
 placed or run; \code{running_jobs} is always empty and the JOBS column is
 always~0.
 
-\paragraph{Manual onboarding.}
-Adding a worker takes several manual steps on two machines: issue a
-certificate on the head, copy three files, run \code{init} on the worker,
-start the agent. Phase~3's \code{clusterd join} is meant to reduce this
-to one command run on the head.
+\paragraph{Onboarding needs SSH from the head, and one thing done by
+hand.}
+\code{clusterd join} adds a machine in one command, but only a machine
+the head can reach over SSH, as a user who can log in there. It cannot
+open the head's firewall, which takes root: if the port is closed,
+\code{join} says so and how to open it, and the operator does. For a
+machine the head cannot reach, the manual procedure remains.
+
+\paragraph{A worker of another kind needs its own executable.}
+\code{join} copies the head's executable, which runs only on machines of
+the head's architecture and with a C library at least as recent. For any
+other machine, clusterd has to be built on a machine like it and the
+result passed with \code{--binary}. Executables built once for each
+architecture, linked statically, would remove both conditions; there are
+none yet.
 
 \paragraph{No storage pooling.}
 Nothing in Phase~1 touches storage; disk space is only reported.
 
-\paragraph{No service management and no orderly shutdown.}
-The agent is a foreground process: it does not restart after a crash and
-does not start at boot. It handles no signals; Ctrl-C or \code{SIGTERM}
-end it immediately. No work is lost today, but the control socket file is
-left behind (it is removed at the next start). Phase~3 installs systemd
-units; orderly shutdown will matter from Phase~2, when a stopping worker
-has jobs running.
+\paragraph{The service is systemd's, and the user's.}
+The agent is installed as a systemd user service. On a machine without
+systemd it has to be started by hand and does not come back by itself.
+Being a user service, it belongs to one account: it starts at boot only
+if that account may keep services running while logged out, which
+\code{service install} arranges where the system lets it and reports
+where it does not. Nothing installs clusterd system-wide, for all users
+or under an account of its own.
+
+\paragraph{A worker does not say goodbye.}
+The agent stops in an orderly way when interrupted or terminated, but a
+worker does not tell the head that it is leaving; the head finds out by
+the timeout. That will not do from Phase~2, when a stopping worker has
+jobs running.
+
+\paragraph{No single command upgrades a cluster.}
+A new version is put into service machine by machine: \code{service
+install} on the head, \code{join} again for each worker. That is one
+command per machine, run from the head, but nothing does them all, checks
+the result, or rolls back.
 
 \paragraph{One run per machine, by design.}
 As stated in the introduction, an individual run is limited to the
@@ -1173,9 +1980,9 @@ not a temporary gap.
 \paragraph{Small scale, one local network.}
 The design assumes a handful to a few tens of machines on one trusted
 local network: all heartbeats converge on the head, through one mutex,
-over one connection per worker. It has not been designed or measured for
-wide-area networks or for hundreds of machines; the automated and
-scripted tests use at most three.
+over one connection per worker, and the head accepts at most 256
+connections. It has not been designed or measured for wide-area networks
+or for hundreds of machines; the tests use at most three.
 
 \subsection{Availability and fault tolerance}
 \label{sec:lim-availability}
@@ -1188,39 +1995,26 @@ For storage, SeaweedFS supports multiple masters with Raft natively, so
 that part is a bounded upgrade later; making the scheduler redundant is a
 separate, harder problem.
 
-\paragraph{The head's address must be fixed and numeric.}
-Each worker stores the head's IP address and port; host names are not
-accepted. If the head's address changes, every worker's
-\code{config.toml} must be edited. Give the head a static address or a
-DHCP reservation.
+\paragraph{Every worker stores the head's address.}
+The address may be a host name, resolved at every connection attempt, so
+the head can change IP address if a name follows it. Without such a name,
+a change of address means editing every worker's \code{config.toml}.
 
-\paragraph{Workers are slow to notice a head machine that disappears.}
-After \code{HelloAck} the head never sends anything, and no TCP
-keep-alive is configured. If the head \emph{process} stops, its operating
-system closes the connections and workers notice at once. But if the
-head \emph{machine} loses power or network, a worker keeps writing
-heartbeats into its socket buffer and only learns that the connection is
-dead when TCP gives up retransmitting --- about 15~minutes with Linux
-defaults. If the head comes back earlier, its kernel answers the next
-retransmission with a reset; since retransmissions back off exponentially
-(up to two minutes apart on Linux), a worker can still stay absent from
-\code{status} for minutes after the head is back. An application-level
-reply from the head, or TCP keep-alive, would bound this to a few
-heartbeat intervals.
+\paragraph{The node table forgets only what is revoked.}
+A machine that has gone, or one that was issued a certificate with a new
+\code{node_id}, stays in \code{status} as \code{DOWN} until the head
+restarts --- unless it is revoked, which removes its row. There is no way
+to drop a row without also shutting the machine out.
 
-\paragraph{The node table never forgets.}
-There is no command to remove a machine. A decommissioned machine, or one
-whose data directory was re-initialised (which creates a new
-\code{node_id}), stays in \code{status} as \code{DOWN} until the head
-restarts.
-
-\paragraph{Duplicate identities are not detected.}
-If a virtual machine is cloned after \code{init}, both copies share the
-same \code{node_id} (and the same certificate). Their heartbeats
-overwrite each other in one row, which then alternates between the two
-machines' figures, and the pool appears smaller than it is. Two machines
-may also carry the same \code{node_name}; nothing checks that names are
-unique.
+\paragraph{A certificate used by two machines is noticed, not prevented.}
+If a virtual machine is cloned after its certificate was installed, or a
+data directory is copied, both copies are the same machine to the head.
+The head keeps one connection per machine and closes the older one when a
+newer one arrives, so the two take turns displacing each other, each
+retrying with back-off, and the single row in \code{status} alternates
+between their figures. The head's log names the situation. Nothing checks
+that names are unique either, though two machines with the same name
+remain two rows.
 
 \paragraph{Failure detection is timeout-only and binary.}
 ``Down'' means only ``no heartbeat received for 15~s''. A crashed
@@ -1232,105 +2026,139 @@ as ``unknown'', not as ``dead''.
 \subsection{Security}
 \label{sec:lim-security}
 
-\paragraph{Machine identity is self-declared.}
-The head admits any connection with a valid cluster certificate and then
-takes \code{node_id} and \code{node_name} from the \code{Hello} message
-as given. The check on later heartbeats only stops a connection from
-switching identity midway. Consequently, anyone holding any one valid
-cluster certificate can register as any machine: overwrite another
-machine's row with false figures, imitate the head's own
-\code{node_id}, or open many connections with invented identifiers to
-fill the table. The \code{cert_fingerprint} field, intended for this kind
-of check, is sent empty and ignored. The fix is to bind identity to the
-certificate --- for example, put the \code{node_id} in the certificate at
-issue time and reject a \code{Hello} that does not match it.
+\paragraph{The CA certificate is not renewed.}
+Machine certificates renew themselves; the CA certificate, valid for
+ten years, does not, because every machine holds a copy of it. The head
+warns from 180~days before it expires and refuses to start once it has;
+the cluster must then be created again and every worker given a new
+certificate. Replacing a CA without an interruption means having every
+machine trust the old and the new one for a while, which is not
+implemented.
 
-\paragraph{Head and worker certificates are interchangeable.}
-Every machine certificate carries the same name, \code{clusterd-node},
-and no extended-key-usage restriction, so any worker's certificate is
-also a valid \emph{head} certificate. Someone who has a worker's private
-key and can divert traffic on the local network (for example by ARP
-spoofing) can impersonate the head to the other workers. Today the impact
-is limited to monitoring data. From Phase~2, when the head sends jobs,
-impersonating the head would mean running arbitrary commands on every
-worker. Before Phase~2 the head needs a distinct identity (a different
-name or usage in its certificate) that workers require.
-
-\paragraph{No revocation and no expiry.}
-Certificates are valid from 1975 to 4096, and there is no revocation list.
-A certificate, once issued, admits its holder for good. The only way to
-exclude a lost or compromised machine is to create a new CA and reissue
-every certificate. Short-lived certificates renewed automatically, or a
-revocation list checked by the head, would address this; Phase~3's
-automated join is the natural place.
-
-\paragraph{The CA key is online and unprotected beyond file permissions.}
+\paragraph{The CA key is online, and now has to be.}
 \code{ca.key} sits unencrypted on the head, which is also a working
-machine of the pool. Whoever obtains it can issue certificates at will;
-compromising the head therefore compromises the whole cluster. The CA is
-also unconstrained (no limit on path length, no name constraints). Moving
-the CA key offline, or encrypting it with a passphrase needed only when
-issuing, would reduce this.
+machine of the pool, and the running head keeps it in memory, since it
+signs renewals. Whoever obtains it can issue certificates at will, for
+either role; compromising the head therefore compromises the whole
+cluster, and the head cannot be revoked: the remedy is a new cluster.
+Automatic renewal rules out the simplest protection, a CA key kept
+offline. What remains possible is a second, short-lived signing
+certificate for day-to-day issuing, with the CA key itself kept away
+from the head; that is not implemented. (A CA created by the first
+version has no path-length limit and keeps that until the cluster is
+re-initialised; nothing in clusterd relies on the limit.)
 
-\paragraph{The listener has no connection limit.}
-Connections that don't finish the handshake are dropped after 10~s,
-silent ones after the heartbeat timeout, and a failed \code{accept} no
-longer stops the head. But there is still no limit on the number of
-simultaneous connections: anyone who can reach the port can keep opening
-connections, each holding a task and a file descriptor for up to 10~s,
-and while the process is out of file descriptors legitimate workers
-cannot connect either. A peer with a valid certificate can also send
-frames of up to 16~MiB, far beyond the roughly hundred bytes a heartbeat
-needs. A connection limit set below the process's file-descriptor limit,
-and a much smaller frame limit, would close this.
+\paragraph{A machine that stays off longer than its certificate lasts
+needs help.}
+A machine renews from a third of its certificate's lifetime, so it can be
+away for the other two thirds --- 60~days by default --- and still come
+back by itself. Beyond that its certificate has expired and it cannot
+renew; someone has to run \code{cert issue --node-id} on the head and
+copy the files, as at the beginning. A pool whose machines are routinely
+off for months should raise \code{cert_validity_days}, at the price of a
+leaked certificate being of use for longer.
 
-\paragraph{Reported figures are trusted as given.}
-The head does not check the figures it receives: a CPU percentage outside
-0--100 or not a number, more free memory than total memory, and so on,
-are stored and displayed as they are. This matters from Phase~2, when the
-scheduler will base decisions on them.
+\paragraph{Expiry depends on clocks.}
+A machine whose clock is far wrong sees valid certificates as expired or
+as not valid yet. A machine without a battery-backed clock is in that
+state from the moment it boots until it has synchronised its time.
+clusterd keeps retrying, so such a machine joins by itself once its clock
+is right, but until then its log blames the certificate. Certificates are
+dated one hour into the past, which absorbs small differences only.
 
-\paragraph{Local socket permissions are implicit.}
-\code{clusterd.sock} and the data directory get whatever permissions the
-process's umask produces; clusterd sets none explicitly. Anyone who can
-connect to the socket can read the status. That is harmless today, but
-Phase~2 commands such as \code{run} over the same socket would need
-explicit permissions or a peer-credential check.
+\paragraph{Revocation is enforced by the head alone, and within seconds
+rather than at once.}
+A revoked machine is turned away at its next handshake and its open
+connection is closed at its next message, so up to one heartbeat interval
+can pass. Today there is nothing a machine could do with that interval.
+From Phase~2 there will be, and revocation will also have to stop the
+jobs the head has given the machine. The certificate of a revoked machine
+remains a valid certificate until it expires; that is harmless only
+because nothing but the head ever relies on a worker's certificate.
+Entries stay on the list until someone removes them.
+
+\paragraph{The connection limit is global, not per source.}
+The head holds at most 256 connections and gives each 10~s to complete
+its handshake. Anyone who can reach the port --- no certificate needed ---
+can therefore occupy all 256 places with connections that say nothing,
+renewing them every 10~s, and keep workers from (re)connecting for as
+long as that is kept up. Established connections are not affected and the
+head itself, \code{status} included, keeps working, which was not the
+case before the limit existed. A limit per source address, or a firewall
+rule that admits only the workers' addresses, would close this.
+
+\paragraph{Figures are checked for plausibility, not for truth.}
+A heartbeat with impossible figures is refused. A machine holding a valid
+certificate can still report any plausible figures about itself. That is
+harmless today; in Phase~2 a machine that lies about its free capacity
+attracts or repels jobs.
+
+\paragraph{Authentication is not post-quantum.}
+The key exchange is (Section~\ref{sec:identity}), so recorded traffic
+stays confidential. The certificates, however, are signed with ECDSA
+P-256, which a quantum computer could forge. Such an attack has to be
+carried out while a connection is being set up, so it needs the machine
+to exist then, not later; that is why the key exchange came first.
+Post-quantum signatures in certificates are not yet available in the
+libraries clusterd issues and verifies certificates with.
+
+\paragraph{A joined machine is trusted as far as SSH is.}
+\code{join} gives a certificate to whatever machine answers at the other
+end of the SSH connection. SSH's own host-key checking is what stands
+between that and an impostor, so the first connection to a machine whose
+host key is unknown deserves the usual care. The certificate itself only
+admits its holder as a worker, which can report figures and nothing
+more today; from Phase~2 a worker receives jobs and their data.
 
 \paragraph{Not audited.}
-None of this has had an independent security review.
+The audit recorded in Section~\ref{sec:defects} was a review of the code
+against this document. It was not an independent security review, and
+none has taken place.
 
 \subsection{Protocol evolution}
 \label{sec:lim-protocol}
 
-\paragraph{Upgrades must be done all at once.}
-The protocol version must match exactly, and there is no negotiation of
-capabilities. Whenever \code{PROTOCOL_VERSION} changes, the head and all
-workers must be upgraded together; a rolling upgrade is impossible.
+\paragraph{Rolling upgrades stop at a change of protocol version.}
+Fields and messages can be added without coordination, and machines
+upgraded one at a time (Section~\ref{sec:versioning}). A change in what
+existing fields mean still needs a new \code{PROTOCOL_VERSION}, which
+must match exactly: such a release has to reach every machine before the
+cluster is whole again. The moves from version~1 to~2, 2 to~3 and 3 to~4
+were all of that kind; the last was the price of the new encoding.
 
-\paragraph{``Additive'' changes are compatible in one direction only.}
-bincode is not self-describing: adding, removing or reordering a field of
-an existing message always breaks the encoding. Appending a new message
-type is safe only if the head is upgraded first, because an older head
-that receives a type it does not know fails to decode the frame and
-closes the connection. (An older worker ignores everything it receives
-after the handshake, so it does not mind.) Note also that bincode's
-default configuration accepts trailing bytes after a valid message, so
-decoding is not a strict validation of the frame.
+\paragraph{No negotiation of capabilities.}
+A machine cannot ask another what it understands. A new version that
+sends something older machines ignore must be able to do without an
+answer, or must wait for a protocol version of its own. Nothing yet
+needs more; if Phase~2 does, a list of capabilities in \code{Hello} is
+an addition the encoding now allows.
 
-\paragraph{The channel is one-way today.}
-The head sends nothing after \code{HelloAck}, and the worker does not
-decode what it receives. Phase~2 needs the head to send jobs, so the
-worker side will have to start decoding messages, and both sides will
-have to handle unknown types gracefully.
+\paragraph{Compatibility rests on discipline.}
+Protocol Buffers makes compatible changes possible; it does not make
+incompatible ones impossible. Reusing a field number, or changing a
+field's type, breaks old machines silently. One test pins the bytes of
+the handshake; nothing checks the rest of \path{wire.proto} against its
+previous version.
+
+\paragraph{The worker acts on nothing the head sends.}
+The head answers heartbeats and renewal requests, and the worker uses
+whatever arrives as a sign of life, but it carries out no instruction.
+Phase~2 needs the head to send jobs, so the worker side has yet to grow
+the code that acts on messages.
 
 \subsection{Accuracy of the resource figures}
 
-\paragraph{One CPU percentage is not comparable between machines.}
-The figure is an average over all cores, and the core count is not
-reported. ``50~\% free'' means one core on a two-core machine and eight
-cores on a sixteen-core one. The scheduler will need the number of cores,
-and probably the load average, in the heartbeat --- a protocol change.
+\paragraph{A snapshot, not a reservation.}
+A figure is up to one heartbeat interval old by the time the head sees
+it, and says what was free, not what has since been promised. Two jobs
+placed within one interval would both be given the same free memory.
+See Section~\ref{sec:lim-design}.
+
+\paragraph{CPU.}
+The CPU figure is an average over all cores since the previous sample ---
+three seconds by default. The core count is reported with it, but the
+load average is not, and neither says how many cores a new job would
+really get.
 
 \paragraph{Disk figure.}
 The disk figure is the free space of the filesystem holding the data
@@ -1341,41 +2169,37 @@ The sender's timestamp is stored but neither shown nor used, and
 ``last seen'' is rounded down to whole seconds.
 
 \paragraph{Linux only.}
-Only Linux is a target platform. On macOS, used for the local smoke test,
-\code{MEM FREE} was observed as 0; the smoke test there validates the
-logic, not the figures.
+Only Linux is a target platform. On macOS, used for development,
+\code{MEM FREE} is not meaningful: it reads~0 or a few hundred megabytes
+on a machine with gigabytes available. Tests there validate the logic,
+not the figures.
 
 \subsection{Operability}
 
-\paragraph{Logs are not where people look.}
-On Linux, logs go only to the journal (when it is reachable), even when
-the agent is run by hand in a terminal, which then stays silent. Step~8
-of the deployment procedure is the first place where this surprises.
-Writing to standard error as well when attached to a terminal would avoid
-the surprise.
+\paragraph{Most misconfiguration still does not stop a worker.}
+A worker whose certificate files are missing stops at once. A worker with
+a wrong head address, a certificate from another cluster, or one the head
+refuses, does not: it retries for ever with back-off and logs the reason
+each time. That is right for a head that is merely down, but nothing
+alerts anyone; someone has to read the log.
 
-\paragraph{Misconfiguration does not fail fast.}
-A worker with missing or wrong certificate files, or a wrong head
-address, does not stop: it retries for ever with back-off and logs a
-warning each time. The warning gives the cause, but nothing stops the
-agent or alerts anyone; someone has to read the journal.
+\paragraph{The firewall is not clusterd's business.}
+clusterd neither opens the head's port nor detects that it is closed. A
+blocked port shows only as handshake timeouts in the workers' logs. This
+is exactly what happened in the two-machine run of
+Section~\ref{sec:verification}.
 
-\paragraph{status works only on the head.}
-On a worker, \code{clusterd status} fails with a message suggesting the
-agent is not running, although it is.
+\paragraph{status is for the user who runs the agent.}
+The control socket is accessible to its owner only. Other users of the
+head machine cannot run \code{clusterd status}. Phase~2 commands on the
+same socket may need group access or a check of the caller's identity.
 
-\paragraph{Heartbeat settings are checked per machine only.}
-Each machine checks its own \code{config.toml} (interval at least 1~s,
-timeout greater than the interval). But the two values that interact live
-on different machines --- the interval on each worker, the timeout on the
-head --- and nothing checks them against each other. A worker whose
-interval is close to or above the head's timeout flaps between up and
-down, and the head closes its connection between heartbeats.
-
-\paragraph{The head reads its certificates once.}
+\paragraph{Certificate files replaced by hand need a restart on the head.}
 A worker reloads its certificate files on every connection attempt, so
-new files take effect at the next reconnection. The head loads them only
-at start-up; changing them requires a restart.
+files copied in take effect at the next reconnection. The head loads the
+files at start-up; it replaces its own certificate without a restart when
+it renews, but files put there by hand are not noticed until it is
+restarted.
 
 \paragraph{The binary is not static.}
 The executable is self-contained apart from the system C library (glibc).
@@ -1391,38 +2215,93 @@ machine-readable output, no health endpoint and no metrics export.
 \subsection{Testing}
 \label{sec:lim-testing}
 
-\paragraph{Fixed ports.}
-Two integration tests use fixed ports (18700 and 18702), and the smoke
-test uses 17700; they fail if the port is in use.
-
 \paragraph{Untested paths.}
-No automated test covers reconnection and back-off, rejection of a
-version mismatch end to end, rejection of a certificate from another CA,
-identity spoofing, the handshake timeout, recovery from a failed
-\code{accept}, or behaviour across separate machines. All the defects of
-Section~\ref{sec:defects} lay in paths that had no test at the time.
+No automated test covers recovery from a failed \code{accept}, the head
+stopping when one of its background tasks dies, a filesystem that stops
+answering, or the actual waits of the back-off (the rule is tested as a
+function; the waits were observed by hand). Real packet loss and network
+partitions have never been produced; a frozen head process stood in for a
+head that lost power.
+
+\paragraph{Separate machines are tested by hand.}
+The runs of Section~\ref{sec:verification} were each done once,
+manually, on one pair of machines. Nothing repeats them, and the service
+is never installed by an automated test. A start at boot has not been
+observed, nor has \code{join} between two machines of the same kind over
+real SSH.
+
+\paragraph{Renewal has only been seen with back-dated certificates.}
+Every test of renewal, automated or on two machines, starts from a
+certificate dated into the past so that renewal is due at once. Nothing
+has yet run for the thirty days after which a certificate issued today
+will be renewed, and nothing tests machines whose clocks disagree.
+
+\paragraph{Property-based, not coverage-guided.}
+The decoder's property-based tests now reach all of it, but they choose
+inputs blindly. A coverage-guided fuzzer (\code{cargo fuzz}) run for
+hours would give stronger assurance.
 
 \paragraph{Timing-dependent scripts.}
-The smoke test relies on fixed sleeps and can give false results on a
-heavily loaded machine. The integration test polls with a deadline
-instead, which is more robust.
+The smoke test relies on fixed sleeps and a fixed port (17700) and can
+give false results on a heavily loaded machine or when the port is in
+use. The integration tests poll with a deadline and pick free ports.
 
-\paragraph{No continuous integration.}
-Tests are run by hand; nothing prevents a regression from being
-committed.
+\paragraph{Continuous integration is configured but unproven.}
+The workflow file exists; it has not run. Until it has, nothing prevents
+a regression from being committed.
+
+\subsection{Open design questions for the next phases}
+\label{sec:lim-design}
+
+These are not defects of what exists, but gaps in what is planned that
+are cheaper to settle before the code is written.
+
+\paragraph{Job files have no home until Phase~4.}
+The roadmap brings jobs in Phase~2 and shared storage in Phase~4. A
+simulation reads inputs and writes results. Until shared storage exists,
+results stay on whichever worker ran the job and inputs must already be
+there. Phase~2 needs either a way to copy files to and from workers or a
+minimal shared filesystem --- plain NFS exported by the head would do ---
+brought forward.
+
+\paragraph{Heartbeats alone cannot drive placement.}
+For the workload this project exists for --- runs that each need a large
+share of a machine's memory --- placing by the last reported free memory
+overcommits: figures are seconds old, and a run's memory grows after it
+starts. The scheduler needs each job to declare what it needs, its own
+account of what it has already promised on each machine, and a memory
+limit enforced per job (a cgroup) so that one run cannot take down the
+others or the agent.
+
+\paragraph{``RAID~5'' on SeaweedFS needs checking against what SeaweedFS
+does.}
+The requirement is parity-style redundancy: lose one disk or machine,
+lose no data, at less than double the space. As far as we know ---
+this has not been verified against a running SeaweedFS --- its erasure
+coding applies to volumes that are full and no longer written, while
+data still being written is protected by keeping whole copies. If so,
+results being produced would cost double the space until their volumes
+are sealed. Separately, the file names and directory tree live in
+SeaweedFS's filer, whose store must also survive the loss of the head;
+several masters do not provide that by themselves.
 
 % ======================================================================
 \section{Defects found and fixed}
 \label{sec:defects}
 % ======================================================================
 
-The defects below were found while writing this document, on
-7~November~2026. D1 to D4 and D8 were reproduced by running the binary
-(macOS development machine); D5 to D7 followed from reading the code and
-standard Unix behaviour. All are fixed, each with a regression test unless
-stated otherwise, and the reproductions were run again against the fixed
-binary. Four related problems that had first been listed as limitations
-were fixed at the same time; they close the section.
+This section records two rounds of defects: those found while writing
+the first version of this document, and those found when the code was
+audited against it six weeks later.
+
+\subsection{Found while writing this document (7 November 2026)}
+
+D1 to D4 and D8 were reproduced by running the binary (macOS development
+machine); D5 to D7 followed from reading the code and standard Unix
+behaviour. All are fixed, each with a regression test unless stated
+otherwise, and the reproductions were run again against the fixed binary.
+Four related problems that had first been listed as limitations were
+fixed at the same time; they close the subsection.
 
 \paragraph{D1. Disk space was reported as zero with a relative data directory.}
 \begin{description}
@@ -1534,6 +2413,302 @@ were fixed at the same time; they close the section.
     \code{ca.key}.
 \end{itemize}
 
+\subsection{Found in the audit of 17 December 2026}
+
+The code was reviewed against this document on 17~December~2026 and the
+defects below were fixed the next day. D9, D10 and D11 were reproduced
+against the unmodified code before being fixed; D12 was observed on the
+Raspberry~Pi; D13 to D17 followed from reading the code and the
+procedure. Each has a regression test unless stated otherwise. The same
+work removed most of the limitations that the first version of this
+document listed as prerequisites for Phase~2; they close the subsection.
+
+\paragraph{D9. One connection could disable status until the head was
+restarted.}
+\begin{description}
+  \item[Symptom] After a single connection had announced a machine name
+    5~MiB long and disconnected, \code{clusterd status} failed with
+    ``connection closed before handshake completed'', and kept failing.
+  \item[Cause] The protocol allowed frames of 16~MiB and put no limit on
+    the strings inside them, while replies on the control socket were
+    limited to 4~MiB. The name was stored in the node table, which never
+    forgets, so every later status reply was too large to send. The same
+    absence of checks let a name or version string carry terminal escape
+    sequences, which \code{status} printed as they were. Any holder of
+    one valid certificate could do either.
+  \item[Fix] Frames are limited to 64~KiB. Names and version strings are
+    short and restricted to printable ASCII, figures are range-checked,
+    and the decoder returns only messages that pass these checks
+    (Section~\ref{sec:identity}). Independently, a status reply that
+    would be too large is replaced by an error that says so.
+\end{description}
+
+\paragraph{D10. The property-based test of the decoder tested almost
+nothing.}
+\begin{description}
+  \item[Cause] A message begins with a four-byte tag of which three
+    values were valid. Uniformly random input was therefore rejected at
+    the tag all but three times in four thousand million: of one million
+    random inputs fed to the decoder, none got further. The test could
+    not have failed for any defect behind the tag, while this document
+    cited it as evidence that the decoder withstands arbitrary input.
+  \item[Fix] Three property-based tests that do reach the rest of the
+    decoder, 2000 cases each: valid messages must round-trip; valid
+    messages with bytes overwritten, cut off or appended; arbitrary bytes
+    behind a valid tag. Whatever decodes must also be valid and encode
+    again. The original test is kept and described as what it is.
+\end{description}
+
+\paragraph{D11. A worker never backed off from a head that did not
+answer.}
+\begin{description}
+  \item[Symptom] Against a head that accepted connections without
+    completing the handshake, or whose port silently dropped packets, a
+    worker retried every 11~s for ever instead of waiting 1, 2, 4, \dots,
+    30~s.
+  \item[Cause] The rule ``a connection that lasted more than 10~s was
+    healthy, so start the back-off again'' measured from the start of the
+    attempt, and an attempt that fails by the 10~s handshake timeout
+    lasts just over 10~s.
+  \item[Fix] Only time after a completed handshake counts. The rule is
+    now a function of its own, with unit tests, and the waits were
+    confirmed on two machines (Section~\ref{sec:verification}).
+\end{description}
+
+\paragraph{D12. In the journal, log lines had lost their cause again.}
+\begin{description}
+  \item[Symptom] On Linux, \code{journalctl -t clusterd} showed ``lost
+    connection to head'' with no reason. The fix for D3 was visible only
+    on a terminal.
+  \item[Cause] The cause was logged as a separate field, and the
+    journal's ordinary view shows only the message. In addition, a peer
+    that had simply stopped was reported as a warning with the text of a
+    TLS error about a missing closing message.
+  \item[Fix] Causes, names and addresses are part of the message text. A
+    connection closed by its peer is reported as a disconnection. No
+    automated test; checked in the journal of the Raspberry~Pi.
+\end{description}
+
+\paragraph{D13. A failed init could leave a directory that init then
+refused.}
+\begin{description}
+  \item[Cause] \code{config.toml} was written before the CA and the
+    certificate were generated and written. If a later step failed, the
+    directory held a \code{config.toml}, which the next \code{init} took
+    as ``already initialised''.
+  \item[Fix] \code{init} checks every argument and generates every key
+    before writing anything, writes \code{config.toml} last, and removes
+    what it wrote if a write fails.
+\end{description}
+
+\paragraph{D14. Sampling free disk space could stall on an unrelated
+filesystem.}
+\begin{description}
+  \item[Cause] Every heartbeat refreshed the figures of \emph{every}
+    mounted filesystem, on a thread of the async runtime, to then use
+    one. A network filesystem whose server is gone blocks such a query
+    indefinitely, so one stale mount anywhere on a machine could stop its
+    heartbeats. The list of mounts was read once at start-up, so a data
+    directory on a filesystem mounted later was reported with the figures
+    of the filesystem above it.
+  \item[Fix] The agent asks the kernel about the data directory's path
+    alone, on a thread reserved for blocking calls. No test of the hang
+    itself, which would need a filesystem that stops answering.
+\end{description}
+
+\paragraph{D15. The head's background tasks were not watched.}
+\begin{description}
+  \item[Cause] The task recording the head's own heartbeat and the task
+    serving the control socket were started and their handles discarded.
+    Had either died, the head would have carried on, reporting itself
+    down or unable to answer \code{status}, behind a process that looked
+    alive.
+  \item[Fix] If either task ends, the head stops with an error naming
+    it. No automated test: it would need a failure injected into a task.
+\end{description}
+
+\paragraph{D16. The local control protocol had no version.}
+\begin{description}
+  \item[Cause] The command and the agent were assumed to be the same
+    build because they are the same file. An agent keeps running when
+    that file is replaced, and the new command would then have misread
+    the old agent's replies, or the reverse.
+  \item[Fix] Every frame on the control socket starts with a version
+    number; a mismatch is reported as ``restart the agent''.
+\end{description}
+
+\paragraph{D17. The deployment procedure's copy step did not work.}
+\begin{description}
+  \item[Cause] Step~6 copied the certificate files into a directory that
+    did not exist yet on the worker, which \code{scp} refuses.
+  \item[Fix] The step uses \code{scp -r}, which creates the directory;
+    confirmed between the two machines, permissions included.
+\end{description}
+
+\paragraph{Fixed at the same time.}
+\begin{itemize}
+  \item \emph{Dependencies with published advisories.} The versions of
+    rustls and rustls-webpki in use had five advisories against them.
+    None applied as clusterd uses them, but all are gone after an update,
+    as is a withdrawn release of serde. \code{rustls-pemfile}, no longer
+    maintained, was replaced by the PEM support of rustls itself.
+  \item \emph{Trailing bytes.} A frame with bytes left over after a valid
+    message was accepted; it is now an error.
+  \item \emph{Minimum Rust version.} The code needs Rust~1.89 and did
+    not say so; the workspace now declares it.
+  \item \emph{Documentation.} The markdown documents claimed that message
+    types could be added without breaking compatibility, which
+    Section~\ref{sec:lim-protocol} already contradicted. They now agree
+    with this document.
+\end{itemize}
+
+\paragraph{Limitations removed at the same time.}
+Each of these was listed in Section~\ref{sec:limitations} of the first
+version; the text there has been replaced by what remains.
+\begin{itemize}
+  \item \emph{Machine identity was self-declared.} The head believed the
+    \code{node_id} announced in \code{Hello}, so any certificate holder
+    could report as any machine or invent machines. The identifier is now
+    in the certificate and in no message.
+  \item \emph{Head and worker certificates were interchangeable.} Every
+    certificate carried the same name and no usage restriction, so a
+    worker's key sufficed to impersonate the head. Certificates are now
+    issued for one role.
+  \item \emph{Workers were slow to notice a head that disappeared} ---
+    about 15~minutes for a head that lost power. The head now answers
+    every heartbeat and a worker gives up after its timeout without an
+    answer.
+  \item \emph{The listener had no connection limit}, and a peer could
+    send 16~MiB frames. There is now a limit of 256 connections, one per
+    machine, and of 64~KiB per frame.
+  \item \emph{Reported figures were trusted as given.} They are now
+    range-checked, and the core count is reported.
+  \item \emph{Duplicate identities were not detected.} The head keeps
+    one connection per machine and logs when a second one arrives.
+  \item \emph{The head's address had to be numeric.} A host name is now
+    accepted and resolved at each attempt.
+  \item \emph{Local socket permissions were implicit.} The socket is
+    \code{0600} and \code{init} creates the data directory \code{0700}.
+  \item \emph{Heartbeat settings were checked per machine only.} The head
+    refuses a worker whose interval its timeout cannot accommodate.
+  \item \emph{No orderly shutdown.} The agent handles \code{SIGINT} and
+    \code{SIGTERM} and removes its control socket.
+  \item \emph{Logs were not where people look.} An agent started in a
+    terminal logs to it.
+  \item \emph{Missing certificate files did not stop a worker.} They do
+    now, at start-up.
+  \item \emph{status on a worker suggested the agent was not running.} It
+    now says that the machine is a worker and names the head.
+  \item \emph{Fixed ports and untested paths.} Integration tests pick
+    free ports and cover reconnection, a version mismatch end to end,
+    another cluster's certificates, identity, the handshake timeout and
+    the connection limit.
+\end{itemize}
+
+\subsection{Limitations removed after the audit (18 December 2026)}
+
+Three further limitations that Section~\ref{sec:limitations} listed after
+the audit were removed in a second change the same day.
+
+\begin{itemize}
+  \item \emph{No revocation and no expiry.} Certificates were valid from
+    1975 to 4096 and could not be withdrawn; the only way to exclude a
+    machine was a new CA. Machine certificates now last 90~days and renew
+    themselves (Section~\ref{sec:renewal}), and a machine can be revoked
+    with one command (Section~\ref{sec:revocation}). Protocol version~3
+    carries the renewal.
+  \item \emph{No post-quantum key exchange.} TLS ran on the ring backend,
+    which has none. It now runs on aws-lc-rs with the hybrid
+    X25519MLKEM768 exchange and accepts no other
+    (Section~\ref{sec:identity}); ring is no longer among the
+    dependencies.
+  \item \emph{Direct TCP between two hosts had not been exercised.} It has
+    now, once (Section~\ref{sec:verification}).
+\end{itemize}
+
+One defect was found on the way, in a test rather than in the program. A
+test of \code{clusterd init} compared the days left on a new certificate
+with a time taken \emph{before} the certificate was issued. It passed on
+the development machine and failed on the Raspberry~Pi, which is slow
+enough for the difference to cross a day boundary. The test now measures
+afterwards. It is recorded here as the kind of error that only running on
+a second, different machine brought out.
+
+\subsection{Limitations removed on 19 December 2026}
+
+A third change removed four more of the limitations that
+Section~\ref{sec:limitations} had listed.
+
+\begin{itemize}
+  \item \emph{Manual onboarding.} Adding a worker took several steps on
+    two machines. \code{clusterd join} now does it in one command from
+    the head (Section~\ref{sec:join}), and \code{clusterd init} needs no
+    options.
+  \item \emph{No service management.} The agent was a foreground process
+    that did not restart after a crash or start at boot. It is now
+    installed as a systemd user service, without root.
+  \item \emph{Upgrades had to be done all at once.} The messages are now
+    Protocol Buffers: fields and messages can be added, and machines
+    upgraded one at a time (Section~\ref{sec:versioning}). This applies
+    from protocol version~4 on; reaching it is itself one last upgrade of
+    the old kind.
+  \item \emph{The wire encoding was no longer maintained.} bincode is no
+    longer among the dependencies; \code{cargo audit} now reports
+    nothing at all.
+\end{itemize}
+
+\subsection{Found when the latest changes first ran on two machines}
+
+The first run of \code{join} over a real SSH connection, between two real
+machines (Section~\ref{sec:verification}), found three defects that the
+automated tests had not. All three were in how \code{join} decides
+whether it has succeeded.
+
+\paragraph{D18. join could not tell a firewall from a slow start.}
+\begin{description}
+  \item[Symptom] With the head behind a firewall, \code{join} set the
+    machine up, waited 30~s, and reported only that the machine had not
+    connected and that its log would say why.
+  \item[Cause] The new machine checked that it could open a TCP
+    connection to the head, and reported the head reachable. This
+    firewall let connections open and then held everything sent on them,
+    so the check passed and the real handshake did not.
+  \item[Fix] The new machine now tries the whole handshake
+    (\code{agent::check_head}) and reports what happened. \code{join}
+    says at once whether it looks like a firewall or a wrong address,
+    what to do, and that the machine will join by itself once the port
+    is open. If a machine still fails to appear, \code{join} fetches the
+    last lines of its log instead of asking the operator to.
+\end{description}
+
+\paragraph{D19. The trial handshake knocked the machine's own agent off.}
+\begin{description}
+  \item[Symptom] Joining a machine that was already a running worker made
+    the head log ``connected again while its earlier connection was still
+    open \dots two machines share this certificate'', and the worker lost
+    its connection.
+  \item[Cause] The trial introduced for D18 was a real handshake under
+    the machine's identity, and the head keeps one connection per
+    machine: it closed the agent's in favour of the trial's.
+  \item[Fix] \code{Hello} has a new field, \code{probe}. A head answers
+    a trial exactly as it would a real \code{Hello} and then closes the
+    connection without counting the machine as connected. The field was
+    added without changing the protocol version; a head that does not
+    know it treats the trial as a real connection, as before the fix,
+    which was observed with the older head agent still running.
+\end{description}
+
+\paragraph{D20. join announced a machine as joined on old evidence.}
+\begin{description}
+  \item[Symptom] Joining a machine again, ``has joined'' was printed
+    immediately, before its restarted agent had connected.
+  \item[Cause] \code{join} waited for the machine to be up in the head's
+    status, and a machine joined again is still up on the strength of
+    its previous agent's heartbeats.
+  \item[Fix] \code{join} waits for a heartbeat received after it started
+    the machine's agent.
+\end{description}
+
 % ======================================================================
 \section{Roadmap}
 % ======================================================================
@@ -1544,39 +2719,54 @@ Planned: \code{clusterd run} to submit a job from the head, placement on
 a machine with free capacity, streaming of the job's output back to the
 head, and job history and queue persisted in SQLite (\code{state.db}).
 New messages: \code{JobAssign}, \code{JobCancel}, \code{JobStarted},
-\code{JobLogChunk}, \code{JobResult}, appended to the enum.
+\code{JobLogChunk}, \code{JobResult}.
 
-Phase~2 turns ``impersonate a machine'' into ``run code on the cluster'',
-so several limitations above become prerequisites rather than
-improvements. In order of importance:
+Phase~2 turns ``reach the head'' into ``run code on the cluster''. The
+first version of this document listed six prerequisites for it, and the
+audit added three: a way to exclude a machine, a decision on the crypto
+backend, and a decision on the wire encoding. All are now in place ---
+identity bound to the certificate; a head identity that workers'
+certificates cannot provide; a bounded listener; validated figures with
+the core count; an answer from the head by which workers detect that it
+has gone; tests for the formerly untested paths; certificates that
+expire, renew and can be revoked; a post-quantum key exchange; messages
+that can grow without breaking machines not yet upgraded --- except that
+the continuous-integration workflow has yet to run. What remains to
+settle before or with Phase~2, in order of importance:
 
 \begin{enumerate}
-  \item Bind machine identity to the certificate
-    (Section~\ref{sec:lim-security}).
-  \item Give the head a certificate identity that workers' certificates
-    cannot provide, and have workers require it.
-  \item Bound the listener further: a connection limit and a smaller
-    frame limit (the timeouts and a non-fatal accept loop are in
-    place).
-  \item Validate reported figures; add the core count (and probably the
-    load average) to \code{Heartbeat}, with a protocol version change.
-  \item Make the worker decode messages after the handshake and handle
-    unknown types gracefully; add an application-level reply so that
-    workers detect a vanished head quickly.
-  \item Add automated tests for the untested paths of
-    Section~\ref{sec:lim-testing}, and set up continuous integration.
+  \item Where job files live, and how placement accounts for what it has
+    promised (Section~\ref{sec:lim-design}).
+  \item The worker acting on messages from the head, telling the head
+    when it leaves with jobs running, and revocation stopping a machine's
+    jobs.
+  \item A connection limit per source, or a documented firewall rule.
+  \item Continuous integration proven by a first run, and a repeatable
+    test on separate machines.
 \end{enumerate}
 
 \subsection{Phase 3: automated join}
 
-Planned: \code{clusterd join}, run on the head, which uses \code{ssh}
-and \code{scp} to copy the binary and a fresh certificate to a new
-machine, initialise it, and install and start a systemd unit. Node
-registration, implicit today through \code{Hello}, will be formalised
-with \code{NodeJoin} and \code{NodeJoinAck} messages. This phase needs
-root on the target machines; the aim is narrow capabilities or a scoped
-helper rather than a root agent. It is also the natural place for
-removing a machine and for revoking or renewing certificates.
+Done, in a narrower form than first planned, and without root:
+\code{clusterd join}, run on the head, uses \code{ssh} to copy the
+executable to a new machine, enrol it, and install and start the agent
+there as a systemd user service (Section~\ref{sec:join}). The plan had
+foreseen \code{NodeJoin} messages in the wire protocol and root on the
+target machines; neither turned out to be needed, since enrolment happens
+before a machine has a certificate to speak the protocol with, and a user
+service needs no privilege.
+
+What is left in this area:
+
+\begin{itemize}
+  \item executables built for each architecture and linked statically, so
+    that \code{join} works on any machine without \code{--binary};
+  \item one command to bring a whole cluster to a new version, in order,
+    checking each machine before going on to the next;
+  \item a system-wide installation, for machines where the agent should
+    not belong to one person's account;
+  \item replacing the CA before its ten years are up.
+\end{itemize}
 
 \subsection{Phase 4: storage orchestration}
 
@@ -1585,8 +2775,9 @@ servers under systemd, and mount the pooled storage with FUSE on every
 machine. The disk figure will then report the storage volume rather than
 the data directory. How SeaweedFS's replication and erasure-coding options
 map onto the requirement ``lose one disk or one machine without losing
-data'' is to be settled in this phase. SeaweedFS supports several masters
-coordinated by Raft, which offers a path out of the head being a single
-point of failure for storage.
+data'' is to be settled in this phase; Section~\ref{sec:lim-design} notes
+what to check first. SeaweedFS supports several masters coordinated by
+Raft, which offers a path out of the head being a single point of failure
+for storage.
 
 \end{document}

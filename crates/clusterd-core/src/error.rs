@@ -39,6 +39,13 @@ pub enum Error {
         "heartbeat_timeout_secs ({timeout}) must be greater than heartbeat_interval_secs ({interval})"
     )]
     HeartbeatTimeoutTooShort { interval: u64, timeout: u64 },
+    #[error("invalid node name {name:?}: {reason}")]
+    InvalidNodeName { name: String, reason: &'static str },
+    #[error(
+        "invalid head address {addr:?}: expected IP:PORT or HOST:PORT, e.g. 192.168.1.10:7700 \
+         or head.local:7700"
+    )]
+    InvalidHeadAddr { addr: String },
 
     #[error("generating certificate")]
     CertGen(#[source] rcgen::Error),
@@ -48,6 +55,13 @@ pub enum Error {
         path: PathBuf,
         #[source]
         source: std::io::Error,
+    },
+    #[error("{what} at {path} is not valid PEM")]
+    ParsePem {
+        what: &'static str,
+        path: PathBuf,
+        #[source]
+        source: rustls::pki_types::pem::Error,
     },
     #[error("no PEM-encoded certificate found in {path}")]
     NoCertInPem { path: PathBuf },
@@ -61,27 +75,91 @@ pub enum Error {
     },
     #[error("TLS configuration error")]
     Tls(#[from] rustls::Error),
+    #[error("certificate could not be parsed: {0}")]
+    ParseCert(String),
+    #[error("the CA key does not belong to the CA certificate")]
+    CaMismatch,
+    #[error(
+        "the cluster CA certificate expired on {date}; no node can connect any more. \
+         The cluster has to be created again: `clusterd init` on a new data directory \
+         for the head, then a new certificate for every worker"
+    )]
+    CaExpired { date: String },
+    #[error("not a P-256 public key")]
+    InvalidPublicKey,
+    #[error("replacing this node's certificate: writing {path}")]
+    InstallIdentity {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the certificate received from the head is not usable: {0}")]
+    RenewedCertUnusable(String),
+    #[error("reading the list of revoked nodes at {path}")]
+    ReadRevoked {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("writing the list of revoked nodes at {path}")]
+    WriteRevoked {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path}, line {line}: expected a node id at the start of the line")]
+    ParseRevoked { path: PathBuf, line: usize },
+    #[error("cert_validity_days must be between 1 and 3650")]
+    InvalidCertValidity,
+    #[error("cannot join: {0}")]
+    Enroll(String),
+    #[error(
+        "certificate at {path} carries no node id; it was issued by an older clusterd. \
+         Issue a new one on the head with `clusterd cert issue` (with `--role head` if \
+         this is the head's own certificate) and copy it here"
+    )]
+    OwnCertWithoutNodeId { path: PathBuf },
+    #[error("the peer's certificate carries no node id")]
+    PeerCertWithoutNodeId,
 
     #[error("io error")]
     Io(#[from] std::io::Error),
     #[error("protocol codec error")]
     Codec(#[from] clusterd_proto::CodecError),
 
-    #[error("connection closed before handshake completed")]
+    #[error(
+        "connection closed before handshake completed (if the other side runs an older \
+         clusterd, it cannot read this one's messages: install the same version on both)"
+    )]
     HandshakeIncomplete,
     #[error("protocol version mismatch: local={local}, remote={remote}")]
-    ProtocolMismatch { local: u16, remote: u16 },
+    ProtocolMismatch { local: u32, remote: u32 },
     #[error("head rejected connection: {0}")]
     HandshakeRejected(String),
-    #[error("unexpected message during handshake: {0:?}")]
+    #[error("refused the node: {0}")]
+    NodeRefused(String),
+    #[error(
+        "expected {expected}, got a kind of message this version does not know (the other \
+         side runs a newer clusterd)"
+    )]
+    UnknownMessage { expected: &'static str },
+    #[error("unexpected message: {0:?}")]
     UnexpectedMessage(Box<clusterd_proto::Message>),
     #[error("handshake not completed within {0:?}")]
     HandshakeTimeout(Duration),
     #[error("no message received for {0:?}")]
     IdleTimeout(Duration),
+    #[error("the head has not answered for {0:?}")]
+    HeadSilent(Duration),
+    #[error("the peer did not take a message within {0:?}")]
+    SendTimeout(Duration),
+    #[error("the same node opened a newer connection")]
+    Superseded,
+    #[error("the node has been revoked")]
+    Revoked,
+    #[error("the node's certificate has expired")]
+    PeerCertExpired,
 
-    #[error("data directory {path} is missing {what}; run `clusterd init` first")]
-    MissingIdentity { path: PathBuf, what: &'static str },
     #[error("another clusterd agent is already running with data directory {path}")]
     AlreadyRunning { path: PathBuf },
     #[error("locking data directory via {path}")]
@@ -117,6 +195,16 @@ pub enum Error {
     },
     #[error("local control-socket IPC error: {0}")]
     LocalIpc(String),
+    #[error(
+        "the agent running on this machine is a different version of clusterd than this \
+         command; restart the agent so that both come from the same binary"
+    )]
+    LocalVersionMismatch,
+    #[error("the agent did not answer within {0:?}")]
+    LocalTimeout(Duration),
+
+    #[error("background task `{task}` stopped unexpectedly: {reason}")]
+    TaskFailed { task: &'static str, reason: String },
 
     #[error("connection closed by peer")]
     ConnectionClosed,
@@ -129,6 +217,10 @@ impl Error {
     /// "io error: invalid peer certificate: UnknownIssuer". Use this when
     /// logging: the plain `Display` of a wrapping variant such as `Io` is
     /// just "io error", which hides the cause that explains the failure.
+    ///
+    /// Put it in the log *message*, not in a field: `journalctl` shows
+    /// only the message unless asked for more, so a cause carried as a
+    /// field is invisible exactly where the logs are read.
     pub fn chain(&self) -> Chain<'_> {
         Chain(self)
     }
