@@ -30,6 +30,7 @@ mod tests {
             protocol_version: crate::message::PROTOCOL_VERSION,
             accepted: true,
             reason: None,
+            forget_term: 0,
         };
         let encoded = msg.encode().unwrap();
         client.send(Bytes::from(encoded)).await.unwrap();

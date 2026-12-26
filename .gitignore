@@ -14,3 +14,6 @@
 /doc/*.fls
 /doc/*.fdb_latexmk
 /doc/*.synctex.gz
+
+# Releases built by bin/build-release.sh
+/dist/

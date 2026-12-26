@@ -22,3 +22,5 @@ tracing-journald = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# To make, in tests, archives that clusterd itself never would.
+tar = { version = "0.4", default-features = false }

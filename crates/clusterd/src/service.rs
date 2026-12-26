@@ -72,7 +72,14 @@ StartLimitIntervalSec=0
 [Service]
 ExecStart={binary} --data-dir {data_dir} agent run
 Restart=always
-RestartSec=10
+# Soon: a machine whose agent is away for long is taken for lost, and its
+# services are started elsewhere.
+RestartSec=2
+# Jobs run in scopes of their own, where the system has them to give. Where
+# it has not they run in here, and are not to end with the agent, nor the
+# agent with one of them that the kernel kills for want of memory.
+KillMode=process
+OOMPolicy=continue
 NoNewPrivileges=yes
 
 [Install]
@@ -143,13 +150,10 @@ pub fn install(data_dir: &Path) -> anyhow::Result<Installed> {
     if std::fs::canonicalize(&running).ok() != std::fs::canonicalize(&binary).ok() {
         let dir = binary.parent().expect("has a parent");
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        // Under another name first, then renamed: replacing a file by
-        // renaming works even while the old one is running.
-        let staged = binary.with_extension("new");
-        std::fs::copy(&running, &staged)
-            .with_context(|| format!("copying the executable to {}", staged.display()))?;
-        std::fs::rename(&staged, &binary)
-            .with_context(|| format!("installing {}", binary.display()))?;
+        // As an upgrade does: also while the old one is running, which is
+        // kept beside it, as `clusterd.previous`.
+        clusterd_core::upgrade::put_in_place(&running, &binary)
+            .with_context(|| format!("copying {} to {}", running.display(), binary.display()))?;
     }
 
     let unit = unit_path()?;
@@ -234,6 +238,10 @@ mod tests {
              \"/home/ann/.local/share/clusterd\" agent run\n"
         ));
         assert!(unit.contains("Restart=always"));
+        // Regression test: where jobs could not have scopes of their own, a
+        // restart of the agent ended them.
+        assert!(unit.contains("\nKillMode=process\n"));
+        assert!(unit.contains("\nOOMPolicy=continue\n"));
         assert!(unit.contains("WantedBy=default.target"));
     }
 

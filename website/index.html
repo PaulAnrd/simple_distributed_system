@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>clusterd: several machines, one cluster</title>
-<meta name="claude:search" content="Product website for clusterd, a small command-line tool that pools a few ordinary Linux machines into one cluster with one command per machine. It explains what the tool does, shows a live example of its status table in which you can stop and start machines, and gives a quick start, a datasheet of measured figures, and a plain account of what works today and what is planned. A landing page for an infrastructure tool, in dark teal and amber.">
+<meta name="claude:search" content="Product website for clusterd, a small command-line tool that pools a few ordinary Linux machines into one cluster with one command per machine and runs commands on whichever machine has room. It explains what the tool does, shows a live example of its status table in which you can stop and start machines, and gives a quick start, a datasheet of measured figures, and a plain account of what works today and what is planned. A landing page for an infrastructure tool, in dark teal and amber.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -377,7 +377,7 @@ footer p { margin: 0 0 0.4rem; max-width: 65ch; }
     <a href="#does">What it does</a>
     <a href="#figures">Figures</a>
     <a href="#stands">Where it stands</a>
-    <span class="version">v0.1.0</span>
+    <span class="version">v0.2.0</span>
   </nav>
 </header>
 
@@ -389,7 +389,7 @@ footer p { margin: 0 0 0.4rem; max-width: 65ch; }
         <span class="h-tight">One cluster.</span>
       </h1>
       <div>
-        <p class="lede">clusterd pools a handful of ordinary Linux machines. One command creates the cluster and one more adds each machine, over the SSH access you already have. It needs no root, and nothing installed on the other machines first.</p>
+        <p class="lede">clusterd pools a handful of ordinary Linux machines and runs your commands on whichever one has room. One command creates the cluster, one more adds each machine over the SSH access you already have, and one runs a job. It needs no root, and nothing installed on the other machines first.</p>
         <div class="actions">
           <a class="button" href="#start">Quick start</a>
           <a class="button quiet" href="#stands">What works today</a>
@@ -409,25 +409,27 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
 'thinkpad' has joined: 2 of 2 machines are up. See `clusterd status`.
 <span class="prompt">$</span> <span class="cmd">clusterd join ann@pi</span>
 'pi' has joined: 3 of 3 machines are up. See `clusterd status`.
+<span class="prompt">$</span> <span class="cmd">clusterd run --cpus 4 --mem 8G -- ./sim --seed 3</span>
+Job 1 is on thinkpad (4 CPUs, 8.0GB memory).
 <span class="prompt">$</span> <span class="cmd">watch -n1 clusterd status</span>
 <span id="status-table"><span class="head-row">NAME     UP     CPUS  CPU FREE  MEM TOTAL   MEM FREE  DISK FREE  JOBS VERSION       CERT  LAST SEEN</span>
-<span class="row">nuc      <span class="state-up">up   </span>     4     97.6%     15.5GB     12.9GB    201.4GB     0 0.1.0          89d     0s ago</span>
-<span class="row">pi       <span class="state-up">up   </span>     4     99.8%      3.9GB      3.6GB     45.2GB     0 0.1.0          89d     2s ago</span>
-<span class="row">thinkpad <span class="state-up">up   </span>     8     84.1%     31.1GB     24.7GB    412.0GB     0 0.1.0          89d     1s ago</span></span></pre>
+<span class="row">nuc      <span class="state-up">up   </span>     4     97.6%     15.5GB     12.9GB    201.4GB     0 0.2.0          89d     0s ago</span>
+<span class="row">pi       <span class="state-up">up   </span>     4     99.8%      3.9GB      3.6GB     45.2GB     0 0.2.0          89d     2s ago</span>
+<span class="row">thinkpad <span class="state-up">up   </span>     8     49.3%     31.1GB     17.2GB    412.0GB     1 0.2.0          89d     1s ago</span></span></pre>
       </div>
       <div class="term-controls">
         <button type="button" id="toggle-thinkpad" data-node="thinkpad" aria-pressed="false">Stop thinkpad</button>
         <button type="button" id="toggle-pi" data-node="pi" aria-pressed="false">Stop pi</button>
-        <p id="demo-note"><span id="demo-said" role="status">All three machines are answering. Each one sends a heartbeat every 3 seconds.</span> <span id="demo-count" aria-hidden="true"></span></p>
+        <p id="demo-note"><span id="demo-said" role="status">All three machines are answering, and thinkpad is running job 1. Each one sends a heartbeat every second.</span> <span id="demo-count" aria-hidden="true"></span></p>
       </div>
     </div>
-    <p class="caption">An example you can play with: stop a machine and watch the head report it. The table is what <code>clusterd status</code> prints; the figures are made up, and each command prints a few more lines than shown.</p>
+    <p class="caption">An example you can play with: stop a machine and watch the head report it. The table is what <code>clusterd status</code> prints; the figures are made up, and some commands print a few more lines than shown.</p>
   </section>
 
   <section class="wrap band" id="start">
     <div class="rail">Quick start</div>
     <div>
-      <h2>From nothing to a working cluster in four commands</h2>
+      <h2>From nothing to a running job in five commands</h2>
       <ol class="steps">
         <li>
           <div>
@@ -455,8 +457,17 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
             <div class="command"><pre><span class="prompt">$ </span><span data-copy>clusterd status</span></pre><button type="button">Copy</button></div>
           </div>
         </li>
+        <li>
+          <div>
+            <p>Run something on it.</p>
+            <div class="command"><pre><span class="prompt">$ </span><span data-copy>clusterd run --follow -- hostname</span></pre><button type="button">Copy</button></div>
+            <p class="after">This prints the name of whichever machine had room. A real run says what it needs, as in <code>clusterd run --cpus 4 --mem 8G -- ./sim</code>. Then <code>clusterd jobs</code> lists what is waiting and running, and <code>clusterd logs 1</code> shows what job 1 printed.</p>
+          </div>
+        </li>
       </ol>
+      <p class="aside">To keep going when the head fails, give it a standby: <code>clusterd join --standby ann@pi</code>. It takes over by itself if the head is lost. For a new version later, run <code>./clusterd upgrade</code> from it on the head: every machine is upgraded, one at a time.</p>
       <p class="aside">If the head has a firewall, let the workers in on port 7700. On Ubuntu that is <code>sudo ufw allow 7700/tcp</code>. When this is what is missing, <code>clusterd join</code> says so.</p>
+      <p class="aside">If the other machines do not have your program and its files, send them along with <code>clusterd run --copy sim.py --copy data -- python3 sim.py</code>. The job runs in a folder of its own among them, and <code>clusterd fetch 2</code> brings back what job 2 made.</p>
     </div>
   </section>
 
@@ -465,6 +476,22 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
     <div>
       <h2>Set it up once, then leave it alone</h2>
       <div class="traits">
+        <div>
+          <h3>Runs a command where there is room</h3>
+          <p><code>clusterd run</code> queues a command and gives it to a machine with the processors and memory it asks for. Its files can go with it, and what it prints and what it makes come back to the head.</p>
+        </div>
+        <div>
+          <h3>Holds each job to what it asked for</h3>
+          <p>The kernel enforces a job's memory and processors, so one run cannot take the machine or the other runs down. Afterwards you see what it really used.</p>
+        </div>
+        <div>
+          <h3>Does not lose a job to a restart</h3>
+          <p>Jobs carry on while an agent or the head is restarted or upgraded. Their output arrives complete, or the end of it if a job prints more than 64&nbsp;MB, and nothing is run twice unless you say a job may be: then one lost with its machine runs again elsewhere. A <code>--service</code>, such as a data feeder, is kept running: started again when it ends, and moved to another machine about 30 seconds after its own goes quiet: 15 seconds to be sure it is down, 15 more in case it comes back.</p>
+        </div>
+        <div>
+          <h3>Keeps going when the head fails</h3>
+          <p><code>clusterd join --standby</code> adds a second head that keeps a copy of everything. If the head is lost, or its disk no longer works, the standby takes over in about 15 seconds, once most of the machines agree, so that two heads are never in charge at once. Nothing that was accepted is lost or run twice.</p>
+        </div>
         <div>
           <h3>Adds a machine in one command</h3>
           <p><code>clusterd join</code> works over your own SSH connection. Run it again on a machine and it repairs it, keeping the machine's identity.</p>
@@ -479,15 +506,11 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
         </div>
         <div>
           <h3>Encrypts every connection</h3>
-          <p>Machines prove who they are with certificates the cluster issues itself. The key exchange is a post-quantum hybrid, so traffic recorded today is built to stay private later.</p>
+          <p>Machines prove who they are with certificates the cluster issues itself, and the key exchange is a post-quantum hybrid. <code>clusterd node revoke</code> shuts a lost machine out within seconds.</p>
         </div>
         <div>
-          <h3>Shuts a machine out</h3>
-          <p><code>clusterd node revoke</code> removes a lost or retired machine within seconds, whatever certificate it still holds.</p>
-        </div>
-        <div>
-          <h3>Upgrades one machine at a time</h3>
-          <p>Old and new versions keep working together while you roll a new one out.</p>
+          <h3>Upgrades in one command</h3>
+          <p><code>clusterd upgrade</code>, run on the head from the new version, upgrades every machine one at a time over the cluster's own connections. Each checks the new executable before it takes it, and starts again from it in a fraction of a second; jobs keep running.</p>
         </div>
       </div>
     </div>
@@ -500,19 +523,25 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
       <div class="sheet-scroll">
         <table class="sheet">
           <tbody>
-            <tr><th scope="row">Program</th><td>one file, 5 MB</td></tr>
-            <tr><th scope="row">Memory per machine</th><td>about 6 MB</td></tr>
-            <tr><th scope="row">Processor use</th><td>0.02 % of one core <small>the head of an idle pool of three</small></td></tr>
+            <tr><th scope="row">Program</th><td>one file, 9.3 MB</td></tr>
+            <tr><th scope="row">Memory per machine</th><td>8 to 10 MB <small>a worker, and the head</small></td></tr>
+            <tr><th scope="row">Memory per running job</th><td>0.6 MB <small>for the process that looks after it</small></td></tr>
+            <tr><th scope="row">Processor use when idle</th><td>less than 0.1 % of one core</td></tr>
             <tr><th scope="row">Time to add a machine</th><td>3 to 5 s <small>over SSH on a local network</small></td></tr>
+            <tr><th scope="row">Time to run a job on another machine</th><td>0.3 s <small>from the command to its result, for a job that does nothing</small></td></tr>
+            <tr><th scope="row">A job is held to</th><td>its memory, processors and time <small>by the Linux kernel, where systemd lets a user set limits</small></td></tr>
+            <tr><th scope="row">Files sent with a job</th><td>up to 1 GB, as fast as the network <small>200 MB in a minute between two machines on Wi-Fi, as fast as copying it with <code>ssh</code></small></td></tr>
             <tr><th scope="row">Root needed</th><td>none <small>except to open the head's firewall port, if it has one</small></td></tr>
             <tr><th scope="row">A stopped machine is reported after</th><td>15 s</td></tr>
+            <tr><th scope="row">A service runs again elsewhere after</th><td>about 30 s <small>30.3 s measured, after its machine froze</small></td></tr>
+            <tr><th scope="row">A standby head takes over after</th><td>about 15 s <small>15.2 and 15.0 s measured, after the head in charge froze; 15.1 to 18.3 s while a job kept the standby's disk busy</small></td></tr>
             <tr><th scope="row">Key exchange</th><td>X25519MLKEM768 <small>the only one accepted</small></td></tr>
             <tr><th scope="row">Certificates</th><td>valid 90 days <small>each machine renews its own from day 30</small></td></tr>
-            <tr><th scope="row">Automated tests</th><td>207</td></tr>
+            <tr><th scope="row">Automated tests</th><td>802</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="caption">Measured on a Raspberry Pi with 4 cores and 4 GB of memory, running Ubuntu 24.04.</p>
+      <p class="caption">Measured on a Raspberry Pi with 4 cores and 4 GB of memory, running Ubuntu 24.04. Jobs were submitted from a second machine.</p>
     </div>
   </section>
 
@@ -520,22 +549,29 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
     <div class="rail">Where it stands</div>
     <div>
       <h2>What works today, and what does not yet</h2>
-      <p>clusterd is at version 0.1.0. Today it builds the cluster and watches it. Running your jobs on it is what comes next.</p>
+      <p>clusterd is at version 0.2.0. Today it builds the cluster, watches it, and runs your commands on it, with their files. Storage shared by every machine is what comes next.</p>
       <div class="stand" style="margin-top:2rem">
         <div>
           <h3><span class="lamp on" aria-hidden="true"></span>Works today</h3>
           <ul>
             <li>See every machine from the head: up or down, free processor, memory and disk</li>
             <li>Add a machine with one command, remove one with another</li>
+            <li>Run a command on a machine with room, follow what it prints, stop it</li>
+            <li>Send a job's files with it and fetch what it made; run a batch as one command, and wait for it</li>
+            <li>Jobs held to their memory, processors and time, and still running after an agent restarts</li>
+            <li>A job run again by itself when its machine was lost, if you allowed it</li>
+            <li>Services that keep running: started again when they end, moved when their machine goes down</li>
+            <li>A standby head that takes over by itself when the head is lost</li>
+            <li>Every machine upgraded with one command, jobs still running</li>
             <li>Encrypted connections between machines that prove who they are</li>
-            <li>Agents that come back by themselves after a crash</li>
           </ul>
         </div>
         <div>
           <h3><span class="lamp half" aria-hidden="true"></span>Being built next</h3>
           <ul>
-            <li>Submit a job from the head and have it run wherever there is room</li>
+            <li>A takeover by hand for a cluster of only two heads, and three heads that need no worker to decide</li>
             <li>One redundant storage space made of every machine's disks</li>
+            <li>A first published release: one download with a ready-made program for each kind of machine, picked by <code>join</code></li>
           </ul>
         </div>
         <div>
@@ -548,10 +584,14 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
       <div class="caveats">
         <h3>Know this before you rely on it</h3>
         <ul>
-          <li>The head is a single point of failure, and it holds the key that issues every certificate.</li>
+          <li>Without a standby head, the head is a single point of failure: while it is down, jobs and services keep running, but none is moved. A standby removes that for the loss of one machine at a time, and needs at least one worker besides the two heads to decide a takeover.</li>
+          <li>Each head holds the key that issues every certificate. Whoever controls one can run commands on every machine.</li>
+          <li>A service that moves is started again from nothing on its new machine, and a machine that is only cut off may run its copy for a while too.</li>
+          <li>Files sent with a job go through the head, once for every job, 1 GB at most. That suits scripts and inputs, not large data sets, which must already be on the machines.</li>
+          <li>A job that was running on a machine that lost power is reported as failed when the machine is back. Submitted with <code>--retry</code>, it runs again instead; if its machine was only cut off, it may then have run twice.</li>
           <li>It has been reviewed and tested by its authors. Nobody independent has audited it.</li>
-          <li><code>join</code> copies the head's own program, which runs on machines like the head. A machine with another processor architecture needs a program built for it.</li>
-          <li>It runs on Linux, and the service uses systemd.</li>
+          <li><code>join</code> copies to each machine a program that runs there. For a machine of another kind than the head, that is the one a release brings for x86-64 or 64-bit ARM Linux. No release has been published yet; until then, the release script builds both, from any machine with the Zig compiler.</li>
+          <li>It runs on Linux, and both the service and the limits on jobs use systemd.</li>
         </ul>
       </div>
     </div>
@@ -559,7 +599,7 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
 </main>
 
 <footer class="wrap">
-  <p>clusterd 0.1.0, written in Rust.</p>
+  <p>clusterd 0.2.0, written in Rust.</p>
   <p>The design, the protocol and every known limitation are written down in the repository: start with <code>README.md</code>, then <code>doc/doc.pdf</code>.</p>
 </footer>
 
@@ -567,10 +607,10 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
 (() => {
   // ---- the live status table ---------------------------------------
   // A small simulation of `clusterd status` on the head of a pool: every
-  // machine sends a heartbeat every 3 seconds, and the head reports a
+  // machine sends a heartbeat every second, and the head reports a
   // machine DOWN once 15 seconds have passed without one. Those are
   // clusterd's real defaults; the resource figures are invented.
-  const HEARTBEAT_MS = 3000;
+  const HEARTBEAT_MS = 1000;
   const TIMEOUT_S = 15;
   const table = document.getElementById('status-table');
   const said = document.getElementById('demo-said');
@@ -580,9 +620,10 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const start = Date.now();
   const nodes = [
-    { name: 'nuc',      cpus: 4, cpu: 97.6, memTotal: '15.5GB', memFree: '12.9GB', disk: '201.4GB', lastBeat: start,        running: true, head: true },
-    { name: 'pi',       cpus: 4, cpu: 99.8, memTotal: '3.9GB',  memFree: '3.6GB',  disk: '45.2GB',  lastBeat: start - 2000, running: true },
-    { name: 'thinkpad', cpus: 8, cpu: 84.1, memTotal: '31.1GB', memFree: '24.7GB', disk: '412.0GB', lastBeat: start - 1000, running: true },
+    { name: 'nuc',      cpus: 4, cpu: 97.6, low: 94, memTotal: '15.5GB', memFree: '12.9GB', disk: '201.4GB', jobs: 0, lastBeat: start,        running: true, head: true },
+    { name: 'pi',       cpus: 4, cpu: 99.8, low: 96, memTotal: '3.9GB',  memFree: '3.6GB',  disk: '45.2GB',  jobs: 0, lastBeat: start - 2000, running: true },
+    // Half of its eight processors are busy with job 1.
+    { name: 'thinkpad', cpus: 8, cpu: 49.3, low: 47, high: 52, memTotal: '31.1GB', memFree: '17.2GB', disk: '412.0GB', jobs: 1, lastBeat: start - 1000, running: true },
   ];
   for (const n of nodes) n.nextBeat = n.lastBeat + HEARTBEAT_MS;
   let watched = null; // the machine the note under the table is about
@@ -620,7 +661,7 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
       const rest = [
         right(n.cpus, 5), right(n.cpu.toFixed(1), 8) + '%',
         right(n.memTotal, 10), right(n.memFree, 10), right(n.disk, 10),
-        right(0, 5), left('0.1.0', 10), right('89d', 7),
+        right(n.jobs, 5), left('0.2.0', 10), right('89d', 7),
         right(secondsSince(n, now) + 's ago', 10),
       ].join(' ');
       n.row.replaceChildren(left(n.name, nameWidth) + ' ', state, ' ' + rest);
@@ -639,7 +680,10 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
           `${TIMEOUT_S} seconds after its last heartbeat.`;
         counting = `${left} s to go.`;
       } else {
-        text = `${watched.name} is reported DOWN. Start it again and it rejoins by itself.`;
+        text = watched.jobs
+          ? `${watched.name} is reported DOWN. Its job goes on if only the agent stopped; ` +
+            `start it again and it rejoins by itself.`
+          : `${watched.name} is reported DOWN. Start it again and it rejoins by itself.`;
       }
       // The sentence is announced to screen readers, so it is written only
       // when it changes; the countdown beside it is for the eye.
@@ -656,8 +700,8 @@ This machine is now the head 'nuc' of a new cluster (/home/ann/.local/share/clus
         n.nextBeat = now + HEARTBEAT_MS;
         n.returning = false;
         // A little life in the processor figure, within a believable range.
-        const drift = (Math.random() - 0.5) * (n.head ? 1.2 : 3);
-        n.cpu = Math.min(100, Math.max(n.head ? 94 : 62, n.cpu + drift));
+        const drift = (Math.random() - 0.5) * 1.2;
+        n.cpu = Math.min(n.high ?? 100, Math.max(n.low, n.cpu + drift));
         if (!still) {
           n.row.classList.remove('beat');
           void n.row.offsetWidth;

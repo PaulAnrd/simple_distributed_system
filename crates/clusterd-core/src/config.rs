@@ -46,14 +46,20 @@ pub struct Config {
     /// may stay switched off and still come back without help.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub cert_validity_days: Option<u32>,
+    /// Whether this machine runs jobs. Absent means that it does. Set to
+    /// `false` to keep a machine in the pool — it is still listed by
+    /// `status` — without the head ever giving it work: a head that
+    /// should stay responsive, say.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub accept_jobs: Option<bool>,
 }
 
 fn default_heartbeat_interval_secs() -> u64 {
-    3
+    crate::enroll::HEARTBEAT_INTERVAL_SECS
 }
 
 fn default_heartbeat_timeout_secs() -> u64 {
-    15
+    crate::enroll::HEARTBEAT_TIMEOUT_SECS
 }
 
 impl Config {
@@ -73,8 +79,9 @@ impl Config {
         self.validate()?;
         let path = config_path(data_dir);
         let text = toml::to_string_pretty(self).map_err(Error::SerializeConfig)?;
-        std::fs::write(&path, text).map_err(|source| Error::WriteConfig { path, source })?;
-        Ok(())
+        // All of it or nothing: a node whose configuration was cut short by
+        // a full disk or a power cut would not start again.
+        replace_file(&path, text.as_bytes()).map_err(|source| Error::WriteConfig { path, source })
     }
 
     /// Checks the configuration as a whole. Applied whenever a
@@ -108,6 +115,11 @@ impl Config {
             return Err(Error::InvalidCertValidity);
         }
         Ok(())
+    }
+
+    /// Whether this machine runs jobs.
+    pub fn accepts_jobs(&self) -> bool {
+        self.accept_jobs.unwrap_or(true)
     }
 
     /// How long the certificates this head issues are valid.
@@ -171,6 +183,62 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// Has the file at `path` hold `contents`, in such a way that whoever reads
+/// it, be it after a power cut, finds what was there before or all of this.
+/// Where a file is there already, the new one gets its permissions, and
+/// where that is a link, what it leads to is what is replaced.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    write_beside(&path, contents, |file, tmp| {
+        file.sync_all()?;
+        std::fs::rename(tmp, &path)
+    })?;
+    sync_dir_of(&path)
+}
+
+/// Has it on disk that the file at `path` goes by that name.
+pub(crate) fn sync_dir_of(path: &Path) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path)?;
+    match path.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Whether [`replace_file`] would do, as far as that can be told without
+/// waiting for the disk: whether there is room, and the filesystem takes
+/// anything at all. What only the disk itself knows it does not find out.
+pub(crate) fn could_replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    write_beside(&path, contents, |_, tmp| std::fs::remove_file(tmp))
+}
+
+/// Writes `contents` to the file from which the one at `path` is replaced,
+/// and has `then` see to it. It is removed again if anything goes wrong.
+fn write_beside(
+    path: &Path,
+    contents: &[u8],
+    then: impl FnOnce(&std::fs::File, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Ok(there) = std::fs::metadata(path) {
+            file.set_permissions(there.permissions())?;
+        }
+        file.write_all(contents)?;
+        then(&file, &tmp)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.toml")
 }
@@ -201,14 +269,41 @@ pub fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("clusterd.lock")
 }
 
+/// Written by an agent that starts again from a new executable, for the
+/// agent it becomes: the processes it started that are still running —
+/// the supervisors of jobs — which stay its children (see `clusterd agent
+/// run`). Read and removed as the agent starts.
+pub fn adopted_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("adopted")
+}
+
 /// Head only: the nodes that are refused whatever certificate they hold
 /// (see `crate::revocation`).
 pub fn revoked_path(data_dir: &Path) -> PathBuf {
     data_dir.join("revoked")
 }
 
+/// Head only: the record of every job (see `crate::jobs::store`).
 pub fn state_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("state.db")
+}
+
+/// Head only: what jobs wrote, one file each.
+pub fn job_logs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("job-logs")
+}
+
+/// Head only: the files that travel with jobs, one directory per job —
+/// those to send with it until it has ended, those it left once it has —
+/// and `incoming`, where `clusterd run` leaves the first for the head.
+pub fn job_files_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("job-files")
+}
+
+/// The jobs this machine holds, one directory each (see
+/// `crate::jobs::dir`).
+pub fn jobs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("jobs")
 }
 
 #[cfg(test)]
@@ -224,6 +319,7 @@ mod tests {
             heartbeat_interval_secs: 3,
             heartbeat_timeout_secs: 15,
             cert_validity_days: None,
+            accept_jobs: None,
         }
     }
 
@@ -236,6 +332,7 @@ mod tests {
             heartbeat_interval_secs: interval,
             heartbeat_timeout_secs: timeout,
             cert_validity_days: None,
+            accept_jobs: None,
         }
     }
 
@@ -250,6 +347,58 @@ mod tests {
             config.cert_validity_days = Some(bad);
             assert!(matches!(config.validate(), Err(Error::InvalidCertValidity)));
         }
+    }
+
+    #[test]
+    fn a_machine_runs_jobs_unless_its_configuration_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = head_config();
+        assert!(config.accepts_jobs());
+        config.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(!text.contains("accept_jobs"), "not written unless set");
+        assert!(Config::load(dir.path()).unwrap().accepts_jobs());
+
+        config.accept_jobs = Some(false);
+        config.save(dir.path()).unwrap();
+        assert!(!Config::load(dir.path()).unwrap().accepts_jobs());
+    }
+
+    #[test]
+    fn a_file_is_replaced_as_a_whole_or_stays_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        replace_file(&path, b"first").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // By way of a link to it, too, which stays one.
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        replace_file(&link, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "as whoever owns it had it");
+
+        // It cannot be written: what was there is still there, and nothing
+        // is left lying about.
+        let tmp = dir.path().join("config.toml.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(replace_file(&path, b"third").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        std::fs::remove_dir(&tmp).unwrap();
+        // Nor if it fails only at the end: there is a directory in its place.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(replace_file(&taken, b"third").is_err());
+        could_replace_file(&taken, b"third").unwrap();
+        std::fs::remove_dir(&taken).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["config.toml", "link.toml"]);
     }
 
     #[test]

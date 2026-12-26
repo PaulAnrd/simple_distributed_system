@@ -136,8 +136,10 @@ pub enum Error {
     ProtocolMismatch { local: u32, remote: u32 },
     #[error("head rejected connection: {0}")]
     HandshakeRejected(String),
-    #[error("refused the node: {0}")]
-    NodeRefused(String),
+    #[error("it had not said who it is when there was no room left for another connection")]
+    MadeRoom,
+    #[error("refused node '{node_name}': {reason}")]
+    NodeRefused { node_name: String, reason: String },
     #[error(
         "expected {expected}, got a kind of message this version does not know (the other \
          side runs a newer clusterd)"
@@ -151,6 +153,11 @@ pub enum Error {
     IdleTimeout(Duration),
     #[error("the head has not answered for {0:?}")]
     HeadSilent(Duration),
+    #[error(
+        "the disk of this machine has not been done with one write for {0:?}; it is out of the \
+         cluster until it is"
+    )]
+    DiskStuck(Duration),
     #[error("the peer did not take a message within {0:?}")]
     SendTimeout(Duration),
     #[error("the same node opened a newer connection")]
@@ -195,6 +202,10 @@ pub enum Error {
     },
     #[error("local control-socket IPC error: {0}")]
     LocalIpc(String),
+    /// It was there, and left before it had answered: it stopped, or is
+    /// starting again, as a new version perhaps.
+    #[error("the agent on this machine stopped before it had answered")]
+    AgentGone,
     #[error(
         "the agent running on this machine is a different version of clusterd than this \
          command; restart the agent so that both come from the same binary"
@@ -203,8 +214,89 @@ pub enum Error {
     #[error("the agent did not answer within {0:?}")]
     LocalTimeout(Duration),
 
+    #[error("the record of jobs at {path} cannot be used")]
+    StateDb {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error(
+        "the record of jobs at {path} was written by a newer clusterd (its layout is version \
+         {found}; this one knows version {known}). Run the newer clusterd on this head"
+    )]
+    StateDbVersion {
+        path: PathBuf,
+        found: i64,
+        known: i64,
+    },
+    #[error("writing job output at {path}")]
+    JobLog {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("keeping a job's files at {path}")]
+    JobFiles {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("preparing the directory for jobs at {path}")]
+    JobsDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the job was not accepted: {0}")]
+    JobRefused(String),
+    #[error("there is no job {0}")]
+    NoSuchJob(u64),
+    #[error("the agent has stopped taking requests about jobs")]
+    JobsStopped,
+    #[error("the head closed this connection")]
+    LinkClosed,
+
+    #[error("this agent is about to stop, or to go on in another role")]
+    Stopping,
+
     #[error("background task `{task}` stopped unexpectedly: {reason}")]
     TaskFailed { task: &'static str, reason: String },
+
+    #[error("starting a thread")]
+    StartThread {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("reading the record of the cluster's heads at {path}")]
+    ReadHeads {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the record of the cluster's heads at {path} cannot be read")]
+    ParseHeads {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error(
+        "the record of the cluster's heads at {path} is damaged: {why}. On a standby head, make \
+         it one again with `clusterd join --standby`"
+    )]
+    HeadsDamaged { path: PathBuf, why: String },
+    #[error("writing the record of the cluster's heads at {path}")]
+    WriteHeads {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    NotActiveHead(String),
+    #[error("what the head in charge sent cannot be applied: {0}")]
+    Replica(String),
+    #[error("the head is no longer in charge: {0}")]
+    SteppedDown(String),
 
     #[error("connection closed by peer")]
     ConnectionClosed,

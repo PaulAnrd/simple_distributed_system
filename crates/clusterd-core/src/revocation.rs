@@ -20,10 +20,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::config::replace_file;
 use crate::error::Error;
+use crate::jobs::Working;
 
 const HEADER: &str = "\
 # Nodes this head refuses, whatever certificate they hold.
@@ -40,7 +44,7 @@ pub struct Entry {
 }
 
 /// The file's text, or `None` if there is no file.
-fn read_text(path: &Path) -> Result<Option<String>, Error> {
+pub(crate) fn read_text(path: &Path) -> Result<Option<String>, Error> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -51,7 +55,8 @@ fn read_text(path: &Path) -> Result<Option<String>, Error> {
     }
 }
 
-fn parse(text: &str, path: &Path) -> Result<Vec<Entry>, Error> {
+/// What a file with this text says, which is at `path`.
+pub(crate) fn parse(text: &str, path: &Path) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -81,12 +86,6 @@ pub fn read(path: &Path) -> Result<Vec<Entry>, Error> {
 
 /// Replaces the list at `path` with `entries`, atomically.
 fn write(path: &Path, entries: &[Entry]) -> Result<(), Error> {
-    use std::io::Write;
-
-    let wrap = |source| Error::WriteRevoked {
-        path: path.to_path_buf(),
-        source,
-    };
     let mut text = HEADER.to_string();
     for entry in entries {
         text.push_str(&entry.node_id.to_string());
@@ -97,13 +96,10 @@ fn write(path: &Path, entries: &[Entry]) -> Result<(), Error> {
         text.push('\n');
     }
 
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp).map_err(wrap)?;
-    file.write_all(text.as_bytes()).map_err(wrap)?;
-    file.sync_all().map_err(wrap)?;
-    std::fs::rename(&tmp, path).map_err(wrap)
+    replace_file(path, text.as_bytes()).map_err(|source| Error::WriteRevoked {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Adds `node_id` to the list at `path`. Returns whether it was added;
@@ -147,8 +143,14 @@ pub struct RevocationList {
     /// The file is a few lines long, so comparing all of it is cheaper
     /// than being clever, and cannot miss a change the way a comparison
     /// of modification times can.
-    text: Option<String>,
-    revoked: HashSet<Uuid>,
+    ///
+    /// Held while the file is read, for which a disk that is busy may take
+    /// its time.
+    text: Mutex<Option<String>>,
+    reading: Working,
+    /// The nodes to refuse. Whatever a node says is checked against them, so
+    /// nobody who holds this waits for anything.
+    revoked: Mutex<HashSet<Uuid>>,
 }
 
 impl RevocationList {
@@ -156,47 +158,66 @@ impl RevocationList {
     /// head does not start without knowing whom to refuse.
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = read_text(path)?;
-        let revoked = parse(text.as_deref().unwrap_or_default(), path)?
-            .into_iter()
-            .map(|e| e.node_id)
-            .collect();
+        let revoked = nodes(&text, path)?;
         Ok(Self {
             path: path.to_path_buf(),
-            text,
-            revoked,
+            text: Mutex::new(text),
+            reading: Working::default(),
+            revoked: Mutex::new(revoked),
         })
     }
 
-    pub fn contains(&self, node_id: Uuid) -> bool {
-        self.revoked.contains(&node_id)
+    fn revoked(&self) -> MutexGuard<'_, HashSet<Uuid>> {
+        self.revoked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads the file again and, if it has changed, returns the nodes
-    /// revoked by the change.
-    ///
-    /// If the changed file cannot be understood, the list in force stays
-    /// as it was and the error is returned — once: the next call sees no
-    /// further change and does nothing, so a broken file is reported when
-    /// it breaks rather than on every heartbeat.
-    pub fn refresh(&mut self) -> Result<Vec<Uuid>, Error> {
-        let text = read_text(&self.path)?;
-        if text == self.text {
-            return Ok(Vec::new());
-        }
-        self.text = text;
-        let revoked: HashSet<Uuid> = parse(self.text.as_deref().unwrap_or_default(), &self.path)?
-            .into_iter()
-            .map(|e| e.node_id)
-            .collect();
-        let newly = revoked.difference(&self.revoked).copied().collect();
-        self.revoked = revoked;
-        Ok(newly)
+    pub fn contains(&self, node_id: Uuid) -> bool {
+        self.revoked().contains(&node_id)
     }
+
+    /// All that are on the list.
+    pub fn all(&self) -> HashSet<Uuid> {
+        self.revoked().clone()
+    }
+
+    /// Reads the file again, which waits for the disk: the list in force
+    /// can be looked at meanwhile.
+    ///
+    /// If the changed file cannot be understood, that list stays as it was
+    /// and the error is returned — once: the next call sees no further
+    /// change and does nothing, so a broken file is reported when it breaks
+    /// rather than on every heartbeat.
+    pub fn refresh(&self) -> Result<(), Error> {
+        let mut last = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        self.reading.begins();
+        let text = read_text(&self.path);
+        self.reading.rests();
+        let text = text?;
+        if text == *last {
+            return Ok(());
+        }
+        let revoked = nodes(&text, &self.path);
+        *last = text;
+        *self.revoked() = revoked?;
+        Ok(())
+    }
+
+    /// How long the disk has taken so far over the file, if it is being read.
+    pub(crate) fn being_read_for(&self) -> Duration {
+        self.reading.stuck_for()
+    }
+}
+
+/// The nodes on a list with this text.
+fn nodes(text: &Option<String>, path: &Path) -> Result<HashSet<Uuid>, Error> {
+    let entries = parse(text.as_deref().unwrap_or_default(), path)?;
+    Ok(entries.into_iter().map(|e| e.node_id).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn list_path() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -279,27 +300,58 @@ mod tests {
     }
 
     #[test]
-    fn refresh_picks_up_changes_and_reports_what_was_newly_revoked() {
+    fn refresh_picks_up_changes() {
         let (_dir, path) = list_path();
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let mut list = RevocationList::load(&path).unwrap();
-        assert!(list.refresh().unwrap().is_empty(), "nothing changed");
+        let list = RevocationList::load(&path).unwrap();
+        list.refresh().unwrap();
+        assert!(list.all().is_empty(), "nothing changed");
 
         revoke(&path, a, "").unwrap();
-        assert_eq!(list.refresh().unwrap(), vec![a]);
+        assert!(!list.contains(a), "not read yet");
+        list.refresh().unwrap();
         assert!(list.contains(a));
-        assert!(list.refresh().unwrap().is_empty(), "nothing changed since");
+        list.refresh().unwrap();
+        assert_eq!(list.all(), HashSet::from([a]), "nothing changed since");
 
         revoke(&path, b, "").unwrap();
-        assert_eq!(list.refresh().unwrap(), vec![b]);
+        list.refresh().unwrap();
+        assert_eq!(list.all(), HashSet::from([a, b]));
 
         unrevoke(&path, a).unwrap();
-        assert!(list.refresh().unwrap().is_empty(), "nothing newly revoked");
+        list.refresh().unwrap();
         assert!(!list.contains(a) && list.contains(b));
 
         std::fs::remove_file(&path).unwrap();
         list.refresh().unwrap();
         assert!(!list.contains(b), "a deleted file is an empty list");
+    }
+
+    #[test]
+    fn the_list_in_force_can_be_looked_at_while_the_file_is_read() {
+        let (_dir, path) = list_path();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        revoke(&path, a, "").unwrap();
+        let list = Arc::new(RevocationList::load(&path).unwrap());
+        assert_eq!(list.being_read_for(), Duration::ZERO);
+        // A pipe: to read it takes until somebody writes to it.
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let being_read = list.clone();
+        let reading = std::thread::spawn(move || being_read.refresh());
+        while list.being_read_for() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let looked_at = list.clone();
+        std::thread::spawn(move || tell.send(looked_at.contains(a) && !looked_at.contains(b)));
+        let in_force = told.recv_timeout(Duration::from_secs(10));
+        std::fs::write(&path, format!("{b}\n")).unwrap();
+        reading.join().unwrap().unwrap();
+        assert_eq!(in_force, Ok(true), "without waiting for the file");
+        assert!(!list.contains(a) && list.contains(b));
+        assert_eq!(list.being_read_for(), Duration::ZERO);
     }
 
     #[test]
@@ -311,7 +363,7 @@ mod tests {
         let (_dir, path) = list_path();
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
         revoke(&path, a, "").unwrap();
-        let mut list = RevocationList::load(&path).unwrap();
+        let list = RevocationList::load(&path).unwrap();
         unrevoke(&path, a).unwrap();
         revoke(&path, b, "").unwrap();
         list.refresh().unwrap();
@@ -323,11 +375,12 @@ mod tests {
         let (_dir, path) = list_path();
         let a = Uuid::now_v7();
         revoke(&path, a, "").unwrap();
-        let mut list = RevocationList::load(&path).unwrap();
+        let list = RevocationList::load(&path).unwrap();
 
         std::fs::write(&path, "not a node id\n").unwrap();
         assert!(list.refresh().is_err());
         assert!(list.contains(a), "the last readable list stays in force");
-        assert!(list.refresh().unwrap().is_empty(), "reported once");
+        assert!(list.refresh().is_ok(), "reported once");
+        assert!(list.contains(a));
     }
 }

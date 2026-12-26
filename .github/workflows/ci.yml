@@ -27,6 +27,27 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  storms:
+    name: storms of random failures
+    # Others each time, and they take minutes: once a week is enough. A storm
+    # that breaks something names its seed, to run it again with SEED=, and a
+    # course of events that does, itself, for COURSE=.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test -p clusterd-core --test integration --locked -- --ignored storm --nocapture
+        env:
+          STORMS: "8"
+      - run: cargo test --release -p clusterd-core --lib --locked -- whatever_happens --nocapture
+        env:
+          COURSES: "20000"
+          SEED: ${{ github.run_number }}000000
+
   msrv:
     name: builds with the declared minimum Rust version
     runs-on: ubuntu-latest

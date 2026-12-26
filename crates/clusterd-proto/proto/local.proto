@@ -11,21 +11,117 @@ package clusterd.local;
 message Request {
   oneof body {
     StatusRequest status = 1;
+    SubmitRequest submit = 2;
+    JobsRequest jobs = 3;
+    CancelRequest cancel = 4;
+    LogsRequest logs = 5;
+    AddHeadRequest add_head = 6;
+    UpgradeRequest upgrade = 7;
+    ShutOutRequest shut_out = 8;
   }
 }
 
 message StatusRequest {}
 
+// One per request, except for LogsRequest, which is answered with any
+// number of `logs_chunk` followed by one `logs_end`, and JobsRequest,
+// whose answer goes on for as long as it says that there is more to come.
 message Response {
   oneof body {
     StatusResponse status = 1;
     // The agent could not answer; why.
     string error = 2;
+    SubmitResponse submit = 3;
+    JobsResponse jobs = 4;
+    CancelResponse cancel = 5;
+    LogsChunk logs_chunk = 6;
+    LogsEnd logs_end = 7;
+    AddHeadResponse add_head = 8;
+    UpgradeResponse upgrade = 9;
+    ShutOutResponse shut_out = 10;
   }
 }
 
 message StatusResponse {
   repeated NodeStatus nodes = 1;
+  // With several heads: what this head knows of them. Absent with one.
+  optional HeadsStatus heads = 2;
+}
+
+message HeadsStatus {
+  // The highest term this head has seen.
+  uint64 term = 1;
+  // Whether this head is the one in charge.
+  bool in_charge = 2;
+  repeated HeadStatus heads = 3;
+  // The workers that count when a head takes over, and how many of them
+  // the head in charge is connected to now (on a standby: 0).
+  uint32 members = 4;
+  uint32 members_up = 5;
+  // How many machines, heads included, a head needs the votes of to take
+  // over.
+  uint32 majority = 6;
+  // On the head in charge: whether it may act on its own, its standby
+  // being out of step, because enough machines know (see wire.proto).
+  bool witnessed = 7;
+  // On a standby: how long ago it last heard from the head in charge, in
+  // milliseconds; absent if it has not since it started.
+  optional uint64 heard_ms_ago = 8;
+  // On the head in charge: how much its standby has still to receive.
+  uint64 standby_rows_left = 9;
+  uint64 standby_bytes_left = 10;
+  // On the head in charge: what is wrong with its disk, while it answers no
+  // other machine for that reason, so that the standby takes over.
+  string disk_trouble = 11;
+  // What keeps the standby from keeping its copy, as it says itself.
+  string copy_trouble = 12;
+  // On a standby that has lost the head in charge: what keeps it from taking
+  // over, if something does.
+  string takeover_trouble = 13;
+  // On the head in charge: how many files that jobs printed or left are on
+  // the standby and not here yet. It was in charge before.
+  uint64 files_to_come = 14;
+}
+
+message HeadStatus {
+  bytes node_id = 1;
+  string name = 2;
+  repeated string addrs = 3;
+  bool active = 4;
+  // In step with the head in charge: may take over.
+  bool eligible = 5;
+  // On the head in charge: whether this head is connected to it.
+  bool connected = 6;
+  bool this_one = 7;
+}
+
+// `clusterd join --standby`: make the machine `standby` the standby head,
+// `own` being this head as the other nodes are to know it.
+message AddHeadRequest {
+  HeadInfo own = 1;
+  HeadInfo standby = 2;
+}
+
+// `clusterd node revoke` and `clusterd node unrevoke`, once either has changed
+// the list of the machines that are shut out: whether that lasts if this head
+// is lost.
+message ShutOutRequest {}
+
+message ShutOutResponse {
+  // No head can take over that does not have the list as it is now.
+  bool lasts = 1;
+}
+
+message HeadInfo {
+  bytes node_id = 1;
+  string name = 2;
+  repeated string addrs = 3;
+}
+
+message AddHeadResponse {
+  // The head list the standby starts with: an Envelope of wire.proto
+  // holding a HeadList.
+  bytes head_list = 1;
 }
 
 message NodeStatus {
@@ -43,4 +139,230 @@ message NodeStatus {
   string agent_version = 11;
   // Whole days until the node's certificate expires; negative once it has.
   sint64 cert_days_left = 12;
+  // As in its heartbeats (wire.proto): the kind of machine, and the
+  // SHA-256 of the executable its agent runs; empty if it does not say.
+  string platform = 13;
+  bytes build = 14;
+  // Where `clusterd upgrade` stands with this machine, if it has been
+  // asked to upgrade it since this head started.
+  optional UpgradeProgress upgrade = 15;
+  // What is the matter with this machine, if something is that its figures
+  // do not show; empty if nothing is.
+  string problem = 16;
+}
+
+// ---------------------------------------------------------------------
+// Upgrades
+// ---------------------------------------------------------------------
+
+// `clusterd upgrade`: replace the executable of the machine `node_id`,
+// which goes by the name of `node_name`, with the file at `path` — on this
+// machine, where the command has put it — which the command has found to be
+// `size` bytes long, with this SHA-256 and of this version. When `node_id`
+// is this head's own, the agent checks the file, puts it in place of its
+// own executable, answers, and starts again from it.
+message UpgradeRequest {
+  string node_name = 1;
+  string path = 2;
+  string version = 3;
+  uint64 size = 4;
+  bytes sha256 = 5;
+  bytes node_id = 6;
+}
+
+// The upgrade is under way: for another machine, follow it in its
+// NodeStatus; for this head, it is done once the agent answers again with
+// the new build.
+message UpgradeResponse {}
+
+message UpgradeProgress {
+  // "sending": the machine is being sent the executable.
+  // "checking": it has all of it, and is checking it.
+  // "restarting": it said it put it in place and is starting again.
+  // "failed": it did not take it; `reason` says why.
+  string state = 1;
+  // How much of it the machine has, and how long it is.
+  uint64 have = 2;
+  uint64 size = 3;
+  // The SHA-256 of the executable it is being given.
+  bytes sha256 = 4;
+  string reason = 5;
+}
+
+// ---------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------
+
+// `clusterd run`. The fields are those of JobAssign in wire.proto, which
+// says what each may hold.
+message SubmitRequest {
+  repeated string argv = 1;
+  repeated EnvVar env = 2;
+  string cwd = 3;
+  bool cwd_required = 4;
+  uint32 cpus = 5;
+  uint64 mem_bytes = 6;
+  // Run it on the machine of this name and no other. Empty: on any.
+  string node = 7;
+  // Run it in a new directory of its own, and bring back the files it
+  // leaves there.
+  bool collect = 8;
+  // The files to send with it: the name of an archive that `clusterd run`
+  // has put in the head's staging directory (`job-files/incoming` in its
+  // data directory). Command and agent are the same account on the same
+  // machine, so the archive itself does not go through this socket.
+  // Empty: none. Implies `collect`.
+  string input_archive = 9;
+  // Stop it if it runs longer than this many seconds. 0: no limit.
+  uint64 time_limit_secs = 10;
+  // How many times to run it again if it is lost with its machine.
+  uint32 retries = 11;
+  // Keep it running: start it again whenever it ends, and on another
+  // machine when its own is lost, until it is cancelled.
+  bool service = 12;
+  // How long its machine may be out of contact before it is started on
+  // another, in seconds; 0 for the default, 30 s.
+  uint64 move_after_secs = 13;
+  // Answer as soon as the job is accepted, whether or not the standby head
+  // has it too: one of many that are submitted one after the other, of
+  // which the last does not say so.
+  bool more_to_come = 14;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message SubmitResponse {
+  JobInfo job = 1;
+}
+
+// `clusterd jobs`.
+message JobsRequest {
+  // Only this job. 0: a list.
+  uint64 number = 1;
+  // In a list: every job the head remembers, instead of those that have
+  // not ended and the most recent that have.
+  bool all = 2;
+}
+
+message JobsResponse {
+  repeated JobInfo jobs = 1;
+  // The head remembers jobs that have ended and that this list leaves out.
+  bool more_ended = 2;
+  // The list goes on in another JobsResponse after this one: it can be
+  // longer than one frame may be.
+  bool more_to_come = 3;
+}
+
+// `clusterd cancel`.
+message CancelRequest {
+  uint64 number = 1;
+}
+
+message CancelResponse {
+  // The job as it is after the request.
+  JobInfo job = 1;
+  // What was done, in a sentence.
+  string outcome = 2;
+}
+
+// `clusterd logs`.
+message LogsRequest {
+  uint64 number = 1;
+  // Keep sending what the job writes until it has ended.
+  bool follow = 2;
+  // What the run before the present one wrote, instead.
+  bool previous = 3;
+  // Leave out what run `seen_run` of the job wrote before `seen`: whoever
+  // asks has it already. If the job is on another run by now, there is
+  // nothing to leave out.
+  uint32 seen_run = 4;
+  uint64 seen = 5;
+}
+
+message LogsChunk {
+  bytes data = 1;
+  // Which run of the job wrote this, counting from 1. When it changes,
+  // the job was lost and is being run again: what was sent before is the
+  // output of a run that is no more.
+  uint32 attempt = 2;
+  // Where `data` starts in what that run wrote, counted from the first
+  // byte. If that is further on than where the piece before ended, or than
+  // 0 for the first, what lies between is no longer kept.
+  uint64 offset = 3;
+}
+
+message LogsEnd {
+  // The job as it is now that everything asked for has been sent.
+  JobInfo job = 1;
+}
+
+message JobInfo {
+  // What people call the job: 1, 2, 3...
+  uint64 number = 1;
+  // 16 bytes.
+  bytes job_id = 2;
+  // "queued", "starting", "running", "done", "failed" or "cancelled".
+  string state = 3;
+  repeated string argv = 4;
+  uint32 cpus = 5;
+  uint64 mem_bytes = 6;
+  // The machine it was asked to run on, if one was named.
+  string pinned_node = 7;
+  // The machine it was given to; empty while it is queued.
+  string node_name = 8;
+  // Whether that machine is answering the head at the moment.
+  bool node_up = 9;
+  uint64 submitted_unix_ms = 10;
+  optional uint64 started_unix_ms = 11;
+  optional uint64 finished_unix_ms = 12;
+  optional uint32 exit_code = 13;
+  optional uint32 signal = 14;
+  // Why it failed, or what it is waiting for; may be empty.
+  string note = 15;
+  // The directory it ran in.
+  string cwd = 16;
+  optional bool limits_enforced = 17;
+  bool cancel_requested = 18;
+  bool out_of_memory = 19;
+  bool output_truncated = 20;
+  // How much output the head has for it.
+  uint64 output_bytes = 21;
+  optional uint64 peak_mem_bytes = 22;
+  optional uint64 cpu_time_ms = 23;
+  optional uint64 wall_time_ms = 24;
+  // The directory it was asked to run in, as submitted.
+  string requested_cwd = 25;
+  // Whether it runs in a directory of its own, from which the files it
+  // leaves are brought back.
+  bool collect = 26;
+  // How much was sent with it, as the length of the archive of its files.
+  uint64 input_bytes = 27;
+  // How much the head has of the archive of the files it left. Once the
+  // job has ended, that is all of it: 0 means it left none.
+  uint64 files_bytes = 28;
+  // Something to know about those files; may be empty.
+  string files_note = 29;
+  // It was stopped for running longer than its time limit.
+  bool timed_out = 30;
+  // The limit, in seconds. 0: none.
+  uint64 time_limit_secs = 31;
+  // Which run of it this is, counting from 1, and how many times it may
+  // be run again in all if it is lost.
+  uint32 attempt = 32;
+  uint32 retries = 33;
+  // For a job that was run again: how the run before this one ended, or
+  // why it was lost.
+  string earlier = 34;
+  // A service: see SubmitRequest.
+  bool service = 35;
+  // As asked for in SubmitRequest; 0 for the default.
+  uint64 move_after_secs = 36;
+  // What the run before this one wrote is kept.
+  bool has_previous = 37;
+  // In a SubmitResponse or a CancelResponse: what was asked is on record
+  // at the head in charge, and its standby head does not have it yet.
+  bool unconfirmed = 38;
 }

@@ -25,11 +25,18 @@ tracing = "0.1"
 thiserror = "1"
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
+# The head's record of jobs. SQLite is compiled in, so that nothing has to
+# be installed on the machines.
+rusqlite = { version = "0.44", features = ["bundled"] }
+# The files that travel with a job. Without its support for extended
+# attributes, which are not carried.
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }

@@ -16,6 +16,10 @@ pub struct HeartbeatSnapshot {
     pub running_jobs: Vec<Uuid>,
     pub agent_version: String,
     pub reported_at: SystemTime,
+    /// The kind of machine, as `linux-aarch64`; empty if it does not say.
+    pub platform: String,
+    /// The SHA-256 of the executable its agent runs, if it says.
+    pub build: Option<[u8; 32]>,
 }
 
 struct NodeEntry {
@@ -45,6 +49,14 @@ pub struct NodeStatus {
     /// has. A healthy node renews at a third of the lifetime, so a figure
     /// that keeps falling below that point is a renewal that is failing.
     pub cert_days_left: i64,
+    pub platform: String,
+    pub build: Option<[u8; 32]>,
+    /// Where `clusterd upgrade` stands with it, if it was asked to upgrade
+    /// it: known to the head in charge, not to this table.
+    pub upgrade: Option<crate::upgrade::Progress>,
+    /// What is the matter with it, if something is that its figures do not
+    /// show: it could not start the jobs it was given, and why.
+    pub problem: Option<String>,
 }
 
 /// Head-side live view of the pool: which nodes have checked in, with what
@@ -54,6 +66,8 @@ pub struct NodeStatus {
 /// arrive.
 pub struct NodeTable {
     nodes: HashMap<Uuid, NodeEntry>,
+    /// See [`NodeStatus::problem`].
+    problems: HashMap<Uuid, String>,
     timeout: Duration,
 }
 
@@ -61,8 +75,17 @@ impl NodeTable {
     pub fn new(timeout: Duration) -> Self {
         Self {
             nodes: HashMap::new(),
+            problems: HashMap::new(),
             timeout,
         }
+    }
+
+    /// Says what is the matter with a node, or that nothing is any more.
+    pub fn set_problem(&mut self, node_id: Uuid, problem: Option<String>) {
+        match problem {
+            Some(problem) => self.problems.insert(node_id, problem),
+            None => self.problems.remove(&node_id),
+        };
     }
 
     /// Records a heartbeat of the node `node_id`, whose certificate
@@ -98,6 +121,7 @@ impl NodeTable {
 
     /// Forgets a node. Returns whether it was known.
     pub fn remove(&mut self, node_id: Uuid) -> bool {
+        self.problems.remove(&node_id);
         self.nodes.remove(&node_id).is_some()
     }
 
@@ -131,6 +155,10 @@ impl NodeTable {
                         Ok(left) => (left.as_secs() / 86_400) as i64,
                         Err(past) => -((past.duration().as_secs() / 86_400) as i64) - 1,
                     },
+                    platform: entry.snapshot.platform.clone(),
+                    build: entry.snapshot.build,
+                    upgrade: None,
+                    problem: self.problems.get(node_id).cloned(),
                 }
             })
             .collect();
@@ -157,7 +185,35 @@ mod tests {
             running_jobs: vec![],
             agent_version: "0.1.0".to_string(),
             reported_at: SystemTime::now(),
+            platform: "linux-aarch64".to_string(),
+            build: Some([9; 32]),
         }
+    }
+
+    #[test]
+    fn status_says_which_build_each_machine_runs_on_which_kind_of_machine() {
+        let mut table = NodeTable::new(Duration::from_secs(15));
+        let node_id = Uuid::now_v7();
+        table.record_heartbeat(node_id, "pi".to_string(), expiry(), snapshot(1));
+        let status = &table.snapshot()[0];
+        assert_eq!(status.platform, "linux-aarch64");
+        assert_eq!(status.build, Some([9; 32]));
+        assert_eq!(status.upgrade, None);
+    }
+
+    #[test]
+    fn status_says_what_is_the_matter_with_a_machine_until_nothing_is() {
+        let mut table = NodeTable::new(Duration::from_secs(15));
+        let node_id = Uuid::now_v7();
+        table.set_problem(node_id, Some("its disk is full".to_string()));
+        table.record_heartbeat(node_id, "pi".to_string(), expiry(), snapshot(1));
+        let problem = |table: &NodeTable| table.snapshot()[0].problem.clone();
+        assert_eq!(problem(&table).as_deref(), Some("its disk is full"));
+        // A heartbeat does not end it; whoever found it does.
+        table.record_heartbeat(node_id, "pi".to_string(), expiry(), snapshot(2));
+        assert!(problem(&table).is_some());
+        table.set_problem(node_id, None);
+        assert_eq!(problem(&table), None);
     }
 
     /// When the certificate of a node in these tests expires.

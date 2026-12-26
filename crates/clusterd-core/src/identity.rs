@@ -12,11 +12,12 @@
 //!   proved possession of, never under anything the peer merely says, so
 //!   holding one node's certificate does not let anyone pose as another
 //!   node.
-//! - **What it may do.** The head's certificate is a TLS *server*
-//!   certificate for the name [`HEAD_SAN`]; a worker's is a TLS *client*
-//!   certificate with no server name at all. A worker's certificate
-//!   therefore cannot be used to impersonate the head, and the head's
-//!   cannot be used to join as a worker.
+//! - **What it may do.** A head's certificate is a TLS *server*
+//!   certificate for the name [`HEAD_SAN`], and a client certificate too,
+//!   so that a standby head can connect to the head in charge; a worker's
+//!   is a TLS *client* certificate with no server name at all. A worker's
+//!   certificate therefore cannot be used to impersonate a head, and a
+//!   head that a head's certificate connects to knows it for a head.
 //! - **Until when.** A leaf is valid for a limited time
 //!   ([`DEFAULT_CERT_LIFETIME`] unless configured otherwise) and is
 //!   replaced automatically well before it runs out (see
@@ -29,7 +30,9 @@
 //! SSH-driven `join`, which already gives us an authenticated channel to
 //! the machine — one trust mechanism bootstrapping the other.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rcgen::{
@@ -114,12 +117,16 @@ impl Validity {
     /// lifetime has passed. Renewing that early is what leaves room for
     /// things to go wrong — a node that is switched off, a head that is
     /// down — for two thirds of the lifetime before anything expires.
+    ///
+    /// Also while it is not valid yet, which is what a machine is left with
+    /// whose clock was ahead when it renewed — one without a battery for
+    /// its clock, say, before it had asked the network for the time.
     pub fn renewal_due(&self, now: SystemTime) -> bool {
         let lifetime = self
             .not_after
             .duration_since(self.not_before)
             .unwrap_or_default();
-        now >= self.not_before + lifetime / 3
+        now < self.not_before || now >= self.not_before + lifetime / 3
     }
 
     /// Whole days until expiry; negative once expired.
@@ -140,6 +147,12 @@ pub struct CertInfo {
     pub validity: Validity,
     /// The subject's public key, as the raw elliptic-curve point.
     pub public_key: Vec<u8>,
+    /// Whether it is a head's certificate: one that carries [`HEAD_SAN`].
+    pub is_head: bool,
+    /// Whether it may be used to connect to a head. A worker's always
+    /// may; a head's may since standby heads, which connect to the head
+    /// in charge (see [`leaf_params`]).
+    pub client_auth: bool,
 }
 
 /// The CA's parameters apart from its validity. Used to create a CA and
@@ -240,13 +253,26 @@ fn leaf_params(
     params.distinguished_name = common_name_dn(node_name);
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![match role {
-        CertRole::Head => ExtendedKeyUsagePurpose::ServerAuth,
-        CertRole::Worker => ExtendedKeyUsagePurpose::ClientAuth,
-    }];
+    // A head is also a client: a standby head connects to the head in
+    // charge, and a head that starts asks the others who is in charge.
+    // That gives a head's key nothing it did not have, since the CA key
+    // that signs every certificate lies beside it.
+    params.extended_key_usages = match role {
+        CertRole::Head => vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ],
+        CertRole::Worker => vec![ExtendedKeyUsagePurpose::ClientAuth],
+    };
     params.not_before = validity.not_before.into();
     params.not_after = validity.not_after.into();
     Ok(params)
+}
+
+/// Checks that the CA key in `ca` belongs to the CA certificate in it: a
+/// pair that does not would issue certificates that nobody accepts.
+pub fn check_ca(ca: &PemPair) -> Result<(), Error> {
+    Issuer::load(ca).map(drop)
 }
 
 /// Issues a certificate, with a new key, for the node `node_id`, signed by
@@ -359,10 +385,26 @@ pub fn cert_info(der: &[u8]) -> Result<CertInfo, Error> {
         not_after: time_of(cert.validity().not_after.timestamp())?,
     };
 
+    let is_head = cert
+        .subject_alternative_name()
+        .map_err(|e| parse_error(&e))?
+        .is_some_and(|san| {
+            san.value
+                .general_names
+                .iter()
+                .any(|name| matches!(name, GeneralName::DNSName(dns) if *dns == HEAD_SAN))
+        });
+    let client_auth = cert
+        .extended_key_usage()
+        .map_err(|e| parse_error(&e))?
+        .is_some_and(|eku| eku.value.client_auth);
+
     Ok(CertInfo {
         node_id,
         validity,
         public_key: cert.public_key().subject_public_key.data.to_vec(),
+        is_head,
+        client_auth,
     })
 }
 
@@ -388,6 +430,15 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// To be held while the certificate and key in `data_dir` are replaced or
+/// read. A role that ends does not wait for a renewal that is under way, and
+/// the next one begins with reading them.
+pub(crate) fn identity_files(data_dir: &Path) -> Arc<Mutex<()>> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    files.entry(data_dir.to_path_buf()).or_default().clone()
+}
+
 /// Replaces this node's certificate and key in `data_dir` with `pair`, in
 /// such a way that a crash or power loss at any moment leaves either the
 /// old pair or the new one — never the certificate of one with the key of
@@ -400,6 +451,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// runs before the files are next loaded, sees which step was reached and
 /// either finishes the replacement or discards it.
 pub fn install_identity(data_dir: &Path, pair: &PemPair) -> Result<(), Error> {
+    let files = identity_files(data_dir);
+    let _held = files.lock().unwrap_or_else(PoisonError::into_inner);
     let cert_next = with_suffix(&config::node_cert_path(data_dir), ".next");
     let key_next = with_suffix(&config::node_key_path(data_dir), ".next");
     // The key first: once the certificate is there under its pending name,
@@ -446,17 +499,10 @@ pub fn recover_pending_identity(data_dir: &Path) -> Result<(), Error> {
 /// Writes `contents` to `path` so that the file either does not exist
 /// under that name or is complete and on disk.
 pub(crate) fn write_whole(path: &Path, contents: &str) -> Result<(), Error> {
-    use std::io::Write;
-
-    let wrap = |source| Error::InstallIdentity {
+    config::replace_file(path, contents.as_bytes()).map_err(|source| Error::InstallIdentity {
         path: path.to_path_buf(),
         source,
-    };
-    let tmp = with_suffix(path, ".tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(wrap)?;
-    file.write_all(contents.as_bytes()).map_err(wrap)?;
-    file.sync_all().map_err(wrap)?;
-    std::fs::rename(&tmp, path).map_err(wrap)
+    })
 }
 
 /// Writes a private key so that it is never readable by anyone but the
@@ -614,10 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn leaf_certificates_are_not_cas_and_are_limited_to_one_tls_role() {
+    fn leaf_certificates_are_not_cas_and_only_a_heads_may_serve() {
         let ca = generate_ca().unwrap();
         for (role, server, client) in [
-            (CertRole::Head, true, false),
+            (CertRole::Head, true, true),
             (CertRole::Worker, false, true),
         ] {
             let leaf = issue_node_cert(&ca, "node-1", Uuid::now_v7(), role, fresh()).unwrap();
@@ -628,6 +674,10 @@ mod tests {
             assert_eq!(usage.server_auth, server, "{role:?}");
             assert_eq!(usage.client_auth, client, "{role:?}");
             assert!(!usage.any);
+            // And that is how they read back.
+            let info = cert_info(&der).unwrap();
+            assert_eq!(info.is_head, role == CertRole::Head, "{role:?}");
+            assert!(info.client_auth, "{role:?}");
         }
     }
 
@@ -718,7 +768,8 @@ mod tests {
     fn renewal_falls_due_after_a_third_of_the_lifetime() {
         let now = SystemTime::now();
         let ninety_days = 90 * DAY;
-        assert!(!aged(Duration::ZERO, ninety_days).renewal_due(now));
+        // (Not of age zero: that would begin a moment after `now`.)
+        assert!(!aged(Duration::from_secs(1), ninety_days).renewal_due(now));
         assert!(!aged(29 * DAY, ninety_days).renewal_due(now));
         assert!(aged(31 * DAY, ninety_days).renewal_due(now));
         assert!(aged(89 * DAY, ninety_days).renewal_due(now));
@@ -726,6 +777,10 @@ mod tests {
         let expired = aged(91 * DAY, ninety_days);
         assert!(expired.renewal_due(now) && expired.expired(now));
         assert!(!aged(89 * DAY, ninety_days).expired(now));
+        // So is one that is not valid yet: made when this machine's clock
+        // was ahead, no other would accept it for as long as it was.
+        let early = Validity::starting_now(ninety_days);
+        assert!(early.renewal_due(now - 400 * DAY));
     }
 
     #[test]
@@ -830,6 +885,25 @@ mod tests {
         let d = Dir::new();
         recover_pending_identity(d.path()).unwrap();
         d.assert_holds(&d.old, "after a recovery with nothing to do");
+    }
+
+    #[test]
+    fn a_pair_can_be_loaded_while_another_is_put_in_its_place() {
+        // Regression test: whoever loaded it finished what the other was in
+        // the middle of, and one of the two failed.
+        let d = Dir::new();
+        std::thread::scope(|threads| {
+            let installing = threads.spawn(|| {
+                for _ in 0..100 {
+                    install_identity(d.path(), &d.new).unwrap();
+                    install_identity(d.path(), &d.old).unwrap();
+                }
+            });
+            while !installing.is_finished() {
+                crate::tls::load_node_identity(d.path()).unwrap();
+            }
+        });
+        d.assert_holds(&d.old, "after the last of them");
     }
 
     /// Every point at which `install_identity` can be cut short, each

@@ -1,0 +1,82 @@
+# Builds a release with bin/build-release.sh when a version tag (v0.2.0)
+# is pushed, checks that what it built is what it should be, and offers it
+# for download as a GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned, with the checksum published for it in
+  # https://ziglang.org/download/index.json.
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+jobs:
+  release:
+    name: build and publish the Linux executables
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag names the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, and Cargo.toml says $version" >&2
+            exit 1
+          fi
+
+      - name: Rust, with the two targets
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          rustup default stable
+
+      - name: zig
+        run: |
+          archive="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl -fsSL -o "$archive" "https://ziglang.org/download/$ZIG_VERSION/$archive"
+          echo "$ZIG_SHA256  $archive" | sha256sum -c
+          tar -xf "$archive"
+          echo "$PWD/zig-x86_64-linux-$ZIG_VERSION" >>"$GITHUB_PATH"
+
+      - run: bin/build-release.sh
+
+      - name: What was built is what it should be
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          release="dist/clusterd-$version"
+          for arch in x86_64 aarch64; do
+            exe="$release/clusterd-$version-linux-$arch"
+            file "$exe"
+            # Linked statically: it needs nothing from the machine.
+            file "$exe" | grep -Eq "statically linked|static-pie linked"
+          done
+          file "$release/clusterd-$version-linux-x86_64" | grep -q "x86-64"
+          file "$release/clusterd-$version-linux-aarch64" | grep -q "aarch64"
+          # This runner is an x86_64 machine: that one runs here, through
+          # the script that picks it, and says which version it is and, in
+          # brackets, which sources it was built from. The other must be
+          # from the same: `clusterd join` and `clusterd upgrade` go by it.
+          said=$("$release/clusterd" --version)
+          sources=$(sed -n "s/^clusterd $version (\([0-9a-f]\{16\}\))\$/\1/p" <<<"$said")
+          test -n "$sources"
+          grep -q "clusterd-built-from=$sources;" "$release/clusterd-$version-linux-aarch64"
+          (cd "$release" && sha256sum -c SHA256SUMS)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/clusterd-$version-linux.tar.gz" \
+            "dist/clusterd-$version-linux.tar.gz.sha256" \
+            --title "clusterd $version" \
+            --notes "Static Linux executables for x86_64 and aarch64 machines. Unpack, then run \`./clusterd init\` on the machine that is to be the head; \`clusterd join\` then copies to each other machine the executable that runs there. See README.md."

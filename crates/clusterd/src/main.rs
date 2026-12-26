@@ -1,10 +1,14 @@
+mod executables;
+mod jobs;
 mod join;
 mod service;
+mod upgrade;
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,7 +16,9 @@ use tracing_subscriber::prelude::*;
 use uuid::Uuid;
 
 use clusterd_core::config::{self, Config, Role};
+use clusterd_core::heads::HeadState;
 use clusterd_core::identity::{self, write_secret, CertRole, PemPair, Validity};
+use clusterd_core::jobs::human_bytes;
 use clusterd_core::nodes::NodeStatus;
 use clusterd_core::{ipc, revocation, tls};
 
@@ -21,12 +27,17 @@ const QUICK_START: &str = "\
 Quick start:
   clusterd init               on the machine that is to be the head
   clusterd join user@host     on the head, once for each other machine
-  clusterd status             on the head, to see the cluster";
+  clusterd join --standby user@host
+                              on the head, for a second head that takes over
+  clusterd status             on the head, to see the cluster
+  clusterd run -- COMMAND     on the head, to run a command where there is room
+  clusterd jobs               on the head, to see what is running
+  clusterd upgrade            on the head, run from a new version, to upgrade every machine";
 
 #[derive(Parser)]
 #[command(
     name = "clusterd",
-    version,
+    version = executables::VERSION,
     about = "Pools a few Linux machines into one cluster",
     after_help = QUICK_START
 )]
@@ -72,11 +83,114 @@ enum Command {
         #[arg(long)]
         ids: bool,
     },
+    /// Run a command on whichever machine has room
+    ///
+    /// Run on the head. The command is queued, given to a machine that
+    /// has the processors and the memory it asks for, and run there as
+    /// the account that machine's agent runs as. What it prints is kept on
+    /// the head: see `clusterd logs`.
+    ///
+    /// The command must exist on the machine that runs it, and so must
+    /// the files it reads, unless they are sent with it: --copy sends
+    /// files and directories along, and what the job leaves comes back
+    /// with `clusterd fetch`. The job gets the environment of that
+    /// machine's agent, not of this shell; pass what it needs with --env,
+    /// or run it through `bash -lc '...'`.
+    ///
+    /// Examples:
+    ///   clusterd run -- ./sim --seed 3
+    ///   clusterd run --cpus 4 --mem 8G --follow -- python3 train.py
+    ///   clusterd run --copy sim.py --copy data -- python3 sim.py data
+    ///   clusterd run --array 1-20 --collect -- ./sim --seed {}
+    #[command(verbatim_doc_comment)]
+    Run(jobs::RunArgs),
+    /// Show the jobs: waiting, running, and those that ended lately
+    ///
+    /// Run on the head.
+    Jobs {
+        /// Show everything about this one job instead of the list.
+        job: Option<u64>,
+        /// List every job the head remembers, not only the latest of
+        /// those that have ended. A job is forgotten 30 days after it ends.
+        #[arg(long, short = 'a')]
+        all: bool,
+    },
+    /// Show what a job has printed
+    ///
+    /// Run on the head. Standard output and standard error of the job are
+    /// one stream, in the order they were written.
+    Logs {
+        /// The job's number, as `clusterd run` and `clusterd jobs` give it.
+        job: u64,
+        /// Keep showing what the job prints until it ends, then exit with
+        /// its exit code. Ctrl-C stops showing; the job goes on.
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Show what the run before this one printed, for a job that was
+        /// run again — a service that crashed, say.
+        #[arg(long, short = 'p', conflicts_with = "follow")]
+        previous: bool,
+    },
+    /// Wait until jobs have ended
+    ///
+    /// Run on the head. Says how each job ended as it does. With one job,
+    /// exits with that job's exit code; with several, with 0 if every one
+    /// of them is done.
+    Wait {
+        /// The numbers of the jobs to wait for, or ranges of them such as
+        /// 12-21. With none: every job that has not ended.
+        jobs: Vec<String>,
+    },
+    /// Get the files a job left
+    ///
+    /// Run on the head. For a job that was submitted with --copy or
+    /// --collect: unpacks what it left in its directory — the files it
+    /// made or changed, not those that were sent with it and that it did
+    /// not touch — into a new directory here, job-N. Nothing that is
+    /// already there is ever written over.
+    ///
+    /// The head keeps what a job left for as long as it remembers the
+    /// job: 30 days.
+    Fetch {
+        /// The numbers of the jobs, or ranges of them such as 12-21.
+        #[arg(required = true)]
+        jobs: Vec<String>,
+        /// The directory to put the files of the one job in, instead of
+        /// job-N. It must not exist yet, or be empty.
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+    },
+    /// Stop a job
+    ///
+    /// Run on the head. A job that is waiting is taken out of the queue. A
+    /// job that is running is asked to stop (SIGTERM) and killed if it
+    /// has not stopped ten seconds later.
+    Cancel {
+        /// The numbers of the jobs to stop, or ranges of them such as
+        /// 12-21.
+        #[arg(required = true)]
+        jobs: Vec<String>,
+    },
     /// Shut a machine out of the cluster, or let one back in
     Node {
         #[command(subcommand)]
         command: NodeCommand,
     },
+    /// Upgrade every machine of the cluster to this version of clusterd
+    ///
+    /// Run on the head in charge, from the new version — from the release
+    /// you unpacked: `./clusterd upgrade`. One machine at a time, the
+    /// standby head first, then the workers, then this head: each is sent
+    /// the new executable over the cluster's own connections (no SSH),
+    /// checks that it runs there, puts it in place of its own and starts
+    /// again from it. Jobs go on running throughout.
+    ///
+    /// Machines of another kind than this one need the executable of this
+    /// version for their kind: a release has one for each kind of Linux
+    /// machine, found beside this one. It stops at the first machine that
+    /// does not take the new version; run again, it takes up where it
+    /// stopped.
+    Upgrade(upgrade::UpgradeArgs),
     /// Run this machine's agent as a service
     ///
     /// Started now, restarted if it stops, started again when the machine
@@ -129,6 +243,13 @@ struct InitArgs {
     /// still come back without help. Can be changed later in config.toml.
     #[arg(long)]
     cert_days: Option<u32>,
+    /// Run no jobs on this machine. A job runs as the account the agent
+    /// runs as, and can read what that can: on a head, that includes the
+    /// key that makes certificates for this cluster. Use this if the jobs
+    /// run programs you do not trust with that. Can be changed later
+    /// (`accept_jobs` in config.toml).
+    #[arg(long)]
+    no_jobs: bool,
     /// Do not install and start the agent as a service.
     #[arg(long)]
     no_service: bool,
@@ -154,7 +275,24 @@ enum InternalCommand {
         node_name: String,
         #[arg(long)]
         head: String,
+        /// As the standby head, listening on `--port`.
+        #[arg(long)]
+        standby: bool,
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        #[arg(long)]
+        no_jobs: bool,
     },
+    /// What an agent starts for each job: stays with the job in the given
+    /// directory from before its command starts until after it has ended.
+    JobRun { dir: PathBuf },
+    /// What an agent starts once, the way it would start a job, to learn
+    /// which limits that way puts on a job on this machine.
+    JobProbe,
+    /// Says in one line what this executable is: its version, the kind of
+    /// machine it is for and its protocol. A machine asks this of an
+    /// executable `clusterd upgrade` sends it, before it takes it.
+    Identify,
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
@@ -236,19 +374,126 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    init_tracing();
+/// A command whose output is cut short — `clusterd status | head` — stops
+/// quietly, as other commands do, instead of reporting that it could not
+/// print the rest: Rust leaves writing to a closed pipe to fail rather
+/// than end the program, and `println!` then panics.
+fn stop_quietly_on_a_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if message.starts_with("failed printing to std") && message.contains("Broken pipe") {
+            // What a shell reports for a command ended by SIGPIPE.
+            std::process::exit(141);
+        }
+        report(info);
+    }));
+}
+
+fn main() -> ExitCode {
+    stop_quietly_on_a_closed_pipe();
     let cli = Cli::parse();
+
+    // The supervisor of a job is this program too, but it is not a
+    // command: it runs for as long as the job, once per job, and is to
+    // cost the machine as little as possible. It gets no logging, no
+    // threads to spare and no async runtime.
+    match &cli.command {
+        Command::Internal {
+            command: InternalCommand::JobRun { dir },
+        } => {
+            return match clusterd_core::jobs::supervisor::run_as_process(dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    // To the job's `supervisor.log`, where the agent
+                    // looks when a job has no result.
+                    eprintln!("could not supervise the job in {}: {e}", dir.display());
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Command::Internal {
+            command: InternalCommand::JobProbe,
+        } => {
+            println!("{}", clusterd_core::jobs::supervisor::probe());
+            return ExitCode::SUCCESS;
+        }
+        Command::Internal {
+            command: InternalCommand::Identify,
+        } => {
+            println!("{}", clusterd_core::upgrade::identity());
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+
+    init_tracing();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: starting the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(e) => {
+            // As `main` returning the error would print it.
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
     match cli.command {
+        Command::Run(args) => return jobs::cmd_run(&data_dir, args).await,
+        Command::Logs {
+            job,
+            follow,
+            previous,
+        } => return jobs::cmd_logs(&data_dir, job, follow, previous).await,
+        Command::Jobs { job, all } => jobs::cmd_jobs(&data_dir, job, all).await,
+        Command::Cancel { jobs } => jobs::cmd_cancel(&data_dir, &jobs).await,
+        Command::Wait { jobs } => return jobs::cmd_wait(&data_dir, &jobs).await,
+        Command::Fetch { jobs, to } => jobs::cmd_fetch(&data_dir, &jobs, to).await,
         Command::Init(args) => cmd_init(&data_dir, args),
         Command::Join(args) => join::cmd_join(&data_dir, args).await,
         Command::Service { command } => cmd_service(&data_dir, command),
         Command::Internal {
-            command: InternalCommand::Join { node_name, head },
-        } => join::cmd_internal_join(&data_dir, &node_name, &head).await,
+            command:
+                InternalCommand::Join {
+                    node_name,
+                    head,
+                    standby: true,
+                    port,
+                    no_jobs,
+                },
+        } => join::cmd_internal_join_standby(&data_dir, &node_name, &head, port, no_jobs).await,
+        Command::Internal {
+            command:
+                InternalCommand::Join {
+                    node_name,
+                    head,
+                    no_jobs,
+                    ..
+                },
+        } => join::cmd_internal_join(&data_dir, &node_name, &head, no_jobs).await,
+        Command::Internal {
+            command:
+                InternalCommand::JobRun { .. } | InternalCommand::JobProbe | InternalCommand::Identify,
+        } => unreachable!("handled before the runtime was started"),
+        Command::Upgrade(args) => return upgrade::cmd_upgrade(&data_dir, args).await,
         Command::Cert {
             command:
                 CertCommand::Issue {
@@ -266,9 +511,10 @@ async fn main() -> anyhow::Result<()> {
         } => cmd_node_revoke(&data_dir, &node, note.as_deref()).await,
         Command::Node {
             command: NodeCommand::Unrevoke { node },
-        } => cmd_node_unrevoke(&data_dir, &node),
+        } => cmd_node_unrevoke(&data_dir, &node).await,
         Command::Status { ids } => cmd_status(&data_dir, ids).await,
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_service(data_dir: &Path, command: ServiceCommand) -> anyhow::Result<()> {
@@ -283,7 +529,9 @@ fn cmd_service(data_dir: &Path, command: ServiceCommand) -> anyhow::Result<()> {
                     data_dir.display()
                 )
             })?;
-            print_installed(&service::install(data_dir)?);
+            let installed = service::install(data_dir)?;
+            print_installed(&installed);
+            keep_executables(data_dir);
         }
         ServiceCommand::Uninstall => {
             service::uninstall()?;
@@ -291,10 +539,47 @@ fn cmd_service(data_dir: &Path, command: ServiceCommand) -> anyhow::Result<()> {
                 "The agent is stopped and will not start again. Its data in {} is untouched.",
                 data_dir.display()
             );
+            // Jobs are not part of the service, on purpose: say so,
+            // rather than let "stopped" be taken to cover them.
+            let jobs = std::fs::read_dir(config::jobs_dir(data_dir))
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            if jobs > 0 {
+                println!(
+                    "{jobs} job(s) this machine holds are not stopped by this: those that are \
+                     running run to their end, and what they report is kept until an agent \
+                     runs here again. To stop them, `clusterd cancel` them on the head first."
+                );
+            }
         }
         ServiceCommand::Status => println!("{}", service::status()?),
     }
     Ok(())
+}
+
+/// On a head: keeps the executables for other kinds of machine that came
+/// with this one, for `clusterd join` (see `executables`), and says which
+/// there are. Not keeping them only means that `join` has to be told
+/// where they are, so a failure is reported and not fatal.
+fn keep_executables(data_dir: &Path) {
+    if !Config::load(data_dir).is_ok_and(|config| config.role == Role::Head) {
+        return;
+    }
+    let kept = std::env::current_exe()
+        .context("finding this executable")
+        .and_then(|exe| executables::keep(&exe, data_dir));
+    match kept {
+        Ok(kinds) if kinds.is_empty() => {}
+        Ok(kinds) => println!(
+            "For machines of other kinds, `clusterd join` copies those kept in {}: {}.",
+            executables::dir(data_dir).display(),
+            kinds.join(", ")
+        ),
+        Err(e) => println!(
+            "The executables for other kinds of machine beside this one could not be kept for \
+             `clusterd join` ({e:#}); pass them to it with --binary."
+        ),
+    }
 }
 
 fn print_installed(installed: &service::Installed) {
@@ -352,11 +637,12 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> anyhow::Result<()> {
                 role: Role::Head,
                 listen_addr: Some(listen_addr),
                 head_addr: None,
-                heartbeat_interval_secs: 3,
-                heartbeat_timeout_secs: 15,
+                heartbeat_interval_secs: clusterd_core::enroll::HEARTBEAT_INTERVAL_SECS,
+                heartbeat_timeout_secs: clusterd_core::enroll::HEARTBEAT_TIMEOUT_SECS,
                 // Written out even at its default, so that whoever opens
                 // the file sees that the setting exists.
                 cert_validity_days: Some(args.cert_days.unwrap_or(90)),
+                accept_jobs: args.no_jobs.then_some(false),
             }
         }
         RoleArg::Worker => {
@@ -377,9 +663,10 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> anyhow::Result<()> {
                 role: Role::Worker,
                 listen_addr: None,
                 head_addr: Some(head_addr),
-                heartbeat_interval_secs: 3,
-                heartbeat_timeout_secs: 15,
+                heartbeat_interval_secs: clusterd_core::enroll::HEARTBEAT_INTERVAL_SECS,
+                heartbeat_timeout_secs: clusterd_core::enroll::HEARTBEAT_TIMEOUT_SECS,
                 cert_validity_days: None,
+                accept_jobs: args.no_jobs.then_some(false),
             }
         }
     };
@@ -464,7 +751,10 @@ fn cmd_init(data_dir: &Path, args: InitArgs) -> anyhow::Result<()> {
                 println!("No agent was started, as asked. To start one: clusterd service install");
             } else {
                 match service::install(data_dir) {
-                    Ok(installed) => print_installed(&installed),
+                    Ok(installed) => {
+                        print_installed(&installed);
+                        keep_executables(data_dir);
+                    }
                     // The cluster exists; only running it is left to do.
                     Err(e) => println!("No agent was started: {e:#}"),
                 }
@@ -576,16 +866,41 @@ fn cmd_cert_issue(
 }
 
 async fn cmd_agent_run(data_dir: PathBuf) -> anyhow::Result<()> {
-    tokio::select! {
-        // Only returns if the agent fails.
-        result = clusterd_core::agent::run(data_dir) => result.map_err(Into::into),
-        // Dropping the agent's future, which leaving this `select!` does,
-        // closes its connections and removes its control socket.
-        signal = shutdown_signal() => {
-            tracing::info!("stopping clusterd agent on {}", signal?);
-            Ok(())
-        }
+    loop {
+        let restart = tokio::select! {
+            // Returns if the agent fails, or once it has been upgraded.
+            result = clusterd_core::agent::run(data_dir.clone()) => result?,
+            // Dropping the agent's future, which leaving this `select!`
+            // does, closes its connections and removes its control socket.
+            signal = shutdown_signal() => {
+                tracing::info!("stopping clusterd agent on {}", signal?);
+                return Ok(());
+            }
+        };
+        // Upgraded. This process goes on as the new executable: the same
+        // process, which the supervisors of the jobs stay children of, and
+        // which systemd, if it runs the agent, sees go on.
+        let error = start_again(&data_dir, &restart.exe);
+        tracing::error!(
+            "could not start again from {}: {error}; going on with this version",
+            restart.exe.display()
+        );
     }
+}
+
+/// Replaces this process with `exe`, run with the arguments this one was
+/// run with. Returns only if that fails.
+fn start_again(data_dir: &Path, exe: &Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    if let Err(e) = clusterd_core::agent::prepare_restart(data_dir) {
+        return e;
+    }
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    command.args(args).exec()
 }
 
 /// Resolves when the process is asked to stop, with the name of the signal.
@@ -605,7 +920,93 @@ fn today() -> String {
     identity::date_of(SystemTime::now())
 }
 
-/// Fails unless `data_dir` is a head's, which is where nodes are managed.
+/// What the agent of `data_dir` knows of the cluster, if it is running;
+/// fails unless `data_dir` is that of the head in charge, which is where
+/// nodes are managed: a standby's list of those shut out is the other
+/// head's, sent to it again and again.
+async fn ensure_in_charge(
+    data_dir: &Path,
+) -> anyhow::Result<Result<Cluster, clusterd_core::error::Error>> {
+    ensure_head(data_dir)?;
+    let known = ipc::query_cluster(&config::uds_socket_path(data_dir)).await;
+    match &known {
+        Ok((_, Some(heads))) => anyhow::ensure!(
+            heads.in_charge,
+            "this head is the standby; run this on the head in charge, {}",
+            heads.active().map_or("(unknown)".to_string(), head_named)
+        ),
+        Ok((_, None)) => {}
+        // Another head may be in charge by now. What was changed here would be
+        // replaced by the list of that one when this head is back.
+        Err(e) => {
+            let heads = HeadState::load(data_dir)?
+                .list
+                .map_or(Vec::new(), |l| l.heads);
+            let own = tls::load_node_identity(data_dir)?.node_id;
+            if let Some(other) = heads.iter().find(|head| head.node_id != own) {
+                anyhow::bail!(
+                    "the agent of this head does not answer ({}), and {} may be in charge of the \
+                     cluster by now: run this there, or start the agent here first",
+                    e.chain(),
+                    match other.addrs.first() {
+                        Some(addr) => format!("{} ({addr})", other.name),
+                        None => other.name.clone(),
+                    }
+                );
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// What was changed on the list of those who are shut out.
+#[derive(Clone, Copy)]
+enum Changed {
+    /// A worker, or so.
+    ShutOut,
+    /// The other head itself.
+    HeadShutOut,
+    LetIn,
+}
+
+/// Says what became of that in a cluster with several heads: whether it holds
+/// if another takes over.
+async fn say_whether_it_lasts(data_dir: &Path, changed: Changed) {
+    let lasts = ipc::shut_out_lasts(&config::uds_socket_path(data_dir)).await;
+    println!("{}", render_lasts(changed, lasts));
+}
+
+fn render_lasts(changed: Changed, lasts: Result<bool, clusterd_core::error::Error>) -> String {
+    let would = match changed {
+        Changed::ShutOut => "let the machine in",
+        Changed::HeadShutOut => "",
+        Changed::LetIn => "still refuse the machine",
+    };
+    match (lasts, changed) {
+        (Ok(true), Changed::HeadShutOut) => "It cannot take over any more; `clusterd join \
+             --standby` makes another machine the standby."
+            .to_string(),
+        (Ok(false), Changed::HeadShutOut) => "It might take over still, if it runs: too few of \
+             the other machines know yet that it may not. Run this again to see whether they do \
+             by then."
+            .to_string(),
+        (Ok(true), _) => "It stays that way if the other head takes over.".to_string(),
+        (Ok(false), _) => format!(
+            "The other head does not know yet: if it took over now, it would {would}. Run this \
+             again to see whether it knows by then."
+        ),
+        (Err(e), _) => format!(
+            "Whether that holds if the other head takes over could not be found out ({}). Run \
+             this again to see.",
+            e.chain()
+        ),
+    }
+}
+
+/// The machines as the head in charge has them, and the heads.
+type Cluster = (Vec<NodeStatus>, Option<ipc::HeadsStatus>);
+
+/// Fails unless `data_dir` is a head's.
 fn ensure_head(data_dir: &Path) -> anyhow::Result<()> {
     let config = Config::load(data_dir)?;
     anyhow::ensure!(
@@ -618,28 +1019,29 @@ fn ensure_head(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 async fn cmd_node_revoke(data_dir: &Path, node: &str, note: Option<&str>) -> anyhow::Result<()> {
-    ensure_head(data_dir)?;
+    let known = ensure_in_charge(data_dir).await?;
+    let heads = known.as_ref().ok().and_then(|(_, heads)| heads.clone());
+    let known = known.map(known_nodes);
 
     // By id, or by the name the running head knows the node under.
-    let statuses = ipc::query_status(&config::uds_socket_path(data_dir)).await;
     let (node_id, name) = match node.parse::<Uuid>() {
         Ok(node_id) => {
-            let name = statuses.ok().and_then(|statuses| {
-                let status = statuses.into_iter().find(|s| s.node_id == node_id)?;
-                Some(status.node_name)
-            });
+            let name = known
+                .ok()
+                .and_then(|known| known.into_iter().find(|known| known.node_id == node_id))
+                .map(|known| known.name);
             (node_id, name)
         }
         Err(_) => {
-            let statuses = statuses.with_context(|| {
+            let known = known.with_context(|| {
                 format!(
                     "'{node}' is not a node id, and looking it up as a name needs the head \
                      agent to be running"
                 )
             })?;
-            let matches: Vec<_> = statuses.iter().filter(|s| s.node_name == node).collect();
+            let matches: Vec<_> = known.iter().filter(|known| known.name == node).collect();
             match matches.as_slice() {
-                [only] => (only.node_id, Some(only.node_name.clone())),
+                [only] => (only.node_id, Some(only.name.clone())),
                 [] => anyhow::bail!(
                     "the head knows no node named '{node}'; see `clusterd status --ids`, or \
                      give the node id"
@@ -649,7 +1051,7 @@ async fn cmd_node_revoke(data_dir: &Path, node: &str, note: Option<&str>) -> any
                     several.len(),
                     several
                         .iter()
-                        .map(|s| format!("  {}", s.node_id))
+                        .map(|known| format!("  {}  {}", known.node_id, known.state))
                         .collect::<Vec<_>>()
                         .join("\n")
                 ),
@@ -680,11 +1082,55 @@ async fn cmd_node_revoke(data_dir: &Path, node: &str, note: Option<&str>) -> any
     } else {
         println!("{label} ({node_id}) was already revoked.");
     }
+    if let Some(heads) = heads {
+        let changed = match heads.heads.iter().any(|head| head.node_id == node_id) {
+            true => Changed::HeadShutOut,
+            false => Changed::ShutOut,
+        };
+        say_whether_it_lasts(data_dir, changed).await;
+    }
     Ok(())
 }
 
-fn cmd_node_unrevoke(data_dir: &Path, node: &str) -> anyhow::Result<()> {
-    ensure_head(data_dir)?;
+/// A machine that `node revoke` can be told of by its name.
+#[derive(Debug, PartialEq)]
+struct Known {
+    node_id: Uuid,
+    name: String,
+    /// For telling two of the same name apart.
+    state: &'static str,
+}
+
+/// The machines the head knows of: those of `clusterd status`, and the
+/// other heads. A standby that has not been back since this head started
+/// is not among the first, and is just the one that has to be shut out for
+/// another to take its place.
+fn known_nodes((nodes, heads): Cluster) -> Vec<Known> {
+    let mut known: Vec<Known> = nodes
+        .into_iter()
+        .map(|node| Known {
+            node_id: node.node_id,
+            name: node.node_name,
+            state: if node.up { "up" } else { "down" },
+        })
+        .collect();
+    for head in heads.map(|heads| heads.heads).unwrap_or_default() {
+        if !known.iter().any(|known| known.node_id == head.node_id) {
+            known.push(Known {
+                node_id: head.node_id,
+                name: head.name,
+                state: "the standby head, not connected",
+            });
+        }
+    }
+    known
+}
+
+async fn cmd_node_unrevoke(data_dir: &Path, node: &str) -> anyhow::Result<()> {
+    // With one head, the agent is not needed: it reads the list again as it
+    // changes.
+    let known = ensure_in_charge(data_dir).await?;
+    let several_heads = known.is_ok_and(|(_, heads)| heads.is_some());
     let path = config::revoked_path(data_dir);
 
     let node_id = match node.parse::<Uuid>() {
@@ -720,6 +1166,9 @@ fn cmd_node_unrevoke(data_dir: &Path, node: &str) -> anyhow::Result<()> {
     } else {
         println!("Node {node_id} was not revoked.");
     }
+    if several_heads {
+        say_whether_it_lasts(data_dir, Changed::LetIn).await;
+    }
     Ok(())
 }
 
@@ -738,11 +1187,226 @@ async fn cmd_status(data_dir: &Path, ids: bool) -> anyhow::Result<()> {
     }
 
     let socket_path = config::uds_socket_path(data_dir);
-    let statuses = ipc::query_status(&socket_path)
+    let (statuses, heads) = ipc::query_cluster(&socket_path)
         .await
         .context("querying local agent for status")?;
-    print!("{}", render_status(&statuses, ids));
+    match heads {
+        Some(heads) if !heads.in_charge => print!("{}", render_standby(&heads)),
+        Some(heads) => {
+            print!("{}", render_heads(&heads, &statuses));
+            println!();
+            print!("{}", render_status(&statuses, ids));
+        }
+        None => print!("{}", render_status(&statuses, ids)),
+    }
     Ok(())
+}
+
+/// A head's name and where it is, for a sentence.
+fn head_named(head: &ipc::HeadStatus) -> String {
+    match head.addrs.first() {
+        Some(addr) => format!("{} ({addr})", head.name),
+        None => head.name.clone(),
+    }
+}
+
+/// A machine with less room than this on its disk may be unable to vote for a
+/// head: a vote is written down before it is given, and there are filesystems
+/// on which even that takes room.
+const ROOM_FOR_A_VOTE: u64 = 64 * 1024;
+
+/// With less of what jobs printed and left on its way to the standby, that is
+/// not worth a word: there nearly always is some.
+const WORTH_SAYING: u64 = 1 << 20;
+
+/// What the head in charge says of the heads, above the table of machines.
+fn render_heads(heads: &ipc::HeadsStatus, machines: &[NodeStatus]) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    let active = heads.active().map_or("?", |head| head.name.as_str());
+    let _ = writeln!(text, "Heads: {active} is in charge (term {}).", heads.term);
+    if !heads.disk_trouble.is_empty() {
+        let _ = writeln!(
+            text,
+            "       Its disk {}: it answers no other machine for now, so that the standby takes \
+             over.",
+            heads.disk_trouble
+        );
+    }
+    for standby in heads.heads.iter().filter(|head| !head.active) {
+        let state = if standby.eligible && heads.standby_bytes_left >= WORTH_SAYING {
+            format!(
+                "in step: it takes over if this head is lost. {} of what jobs printed and left \
+                 are on their way to it still",
+                human_bytes(heads.standby_bytes_left)
+            )
+        } else if standby.eligible {
+            "in step: it takes over if this head is lost".to_string()
+        } else if !heads.copy_trouble.is_empty() {
+            format!(
+                "and cannot keep its copy: {}. Until it can, it may not take over",
+                heads.copy_trouble
+            )
+        } else if standby.connected {
+            format!(
+                "catching up: {} job(s) and {} of files to go",
+                heads.standby_rows_left,
+                human_bytes(heads.standby_bytes_left)
+            )
+        } else {
+            "not connected: it may not take over until it is back and has caught up".to_string()
+        };
+        let _ = writeln!(
+            text,
+            "       {} is the standby, {state}.",
+            head_named(standby)
+        );
+        if heads.files_to_come > 0 {
+            let _ = writeln!(
+                text,
+                "       It was in charge before, and some of what jobs printed and left is only \
+                 there: {} file(s) are on their way here.",
+                heads.files_to_come
+            );
+        }
+    }
+    let voters = heads.heads.len() as u32 + heads.members;
+    let up = 1
+        + heads.members_up
+        + heads
+            .heads
+            .iter()
+            .filter(|h| !h.active && h.connected)
+            .count() as u32;
+    if voters < 3 {
+        let _ = writeln!(
+            text,
+            "       Takeover is not automatic: with no worker, nobody can tell a lost head from \
+             one out of the other's reach."
+        );
+    } else {
+        let _ = write!(
+            text,
+            "       A takeover needs {} of the {voters} machines; {up} are connected to this head.",
+            heads.majority
+        );
+        let is_worker = |id| heads.heads.iter().all(|head| head.node_id != id);
+        for full in machines
+            .iter()
+            .filter(|m| m.up && is_worker(m.node_id) && m.disk_free_bytes < ROOM_FOR_A_VOTE)
+        {
+            let _ = write!(
+                text,
+                " The disk of {} is full: it may be unable to vote.",
+                full.node_name
+            );
+        }
+        text.push('\n');
+    }
+    if !heads.witnessed && !heads.heads.iter().any(|h| !h.active && h.eligible) {
+        let _ = writeln!(
+            text,
+            "       Waiting for enough machines to know that the standby is out of step: until \
+             then, nothing new is started."
+        );
+    }
+    text
+}
+
+/// A standby that has heard from the head in charge within this time is
+/// connected to it: they talk every second.
+const IN_TOUCH: Duration = Duration::from_secs(5);
+
+/// What a standby head says of itself, which is all it shows.
+fn render_standby(heads: &ipc::HeadsStatus) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    let this = heads
+        .heads
+        .iter()
+        .find(|head| head.this_one)
+        .map_or("This machine", |head| head.name.as_str());
+    let active = heads.active();
+    if heads.stands_again() {
+        let voters = heads.heads.len() as u32 + heads.members;
+        let _ = write!(
+            text,
+            "{this} was in charge of this cluster (term {}), and cannot tell whether the other \
+             head has taken over since: it is asking the other machines for their votes.\nIt is \
+             in charge again for certain once {} of the {voters} machines agree, or the other \
+             head is back and has not taken over.",
+            heads.term, heads.majority
+        );
+        if !heads.takeover_trouble.is_empty() {
+            let _ = write!(text, " Until now: {}.", heads.takeover_trouble);
+        }
+        text.push('\n');
+        return text;
+    }
+    let _ = writeln!(
+        text,
+        "{this} is the standby head of this cluster (term {}).",
+        heads.term
+    );
+    let heard = match heads.heard_ms_ago {
+        Some(ms) => format!("last heard from {:.1} s ago", ms as f64 / 1000.0),
+        None => "not heard from since this agent started".to_string(),
+    };
+    let _ = writeln!(
+        text,
+        "The head in charge is {}, {heard}.",
+        active.map_or_else(|| "unknown".to_string(), head_named)
+    );
+    let eligible = heads
+        .heads
+        .iter()
+        .any(|head| head.this_one && head.eligible);
+    let _ = writeln!(
+        text,
+        "{}",
+        if eligible {
+            // What it was last told: the head in charge may have let go of
+            // it since, and the other machines know if it has.
+            let in_touch = heads
+                .heard_ms_ago
+                .is_some_and(|ms| ms < IN_TOUCH.as_millis() as u64);
+            let voters = heads.heads.len() as u32 + heads.members;
+            let mut state = format!(
+                "It {}{}",
+                if in_touch {
+                    "is in step with it"
+                } else {
+                    "was in step with it when it last heard from it"
+                },
+                if voters < 3 {
+                    ", but does not take over by itself: with no worker, nobody can tell a lost \
+                     head from one out of the other's reach."
+                        .to_string()
+                } else {
+                    format!(
+                        ", and takes over if it is lost, with {} of the {voters} machines \
+                         agreeing.",
+                        heads.majority
+                    )
+                }
+            );
+            if !heads.takeover_trouble.is_empty() {
+                let _ = write!(state, " It cannot now: {}.", heads.takeover_trouble);
+            }
+            state
+        } else {
+            let mut state = "It is not in step with it yet, and would not take over.".to_string();
+            if !heads.copy_trouble.is_empty() {
+                let _ = write!(state, " It cannot keep its copy: {}.", heads.copy_trouble);
+            }
+            state
+        }
+    );
+    let _ = writeln!(
+        text,
+        "The machines and the jobs are shown on the head in charge: run `clusterd status` there."
+    );
+    text
 }
 
 fn render_status(statuses: &[NodeStatus], ids: bool) -> String {
@@ -805,18 +1469,13 @@ fn render_status(statuses: &[NodeStatus], ids: bool) -> String {
         }
         let _ = writeln!(table);
     }
-    table
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit_idx = 0;
-    while value >= 1024.0 && unit_idx < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit_idx += 1;
+    // What the figures do not show.
+    for s in statuses {
+        if let Some(problem) = &s.problem {
+            let _ = writeln!(table, "{} {problem}", s.node_name);
+        }
     }
-    format!("{value:.1}{}", UNITS[unit_idx])
+    table
 }
 
 /// Logs go where someone will look for them. Run by hand in a terminal,
@@ -824,13 +1483,16 @@ fn human_bytes(bytes: u64) -> String {
 /// redirected — it is the journal where there is one, with standard error
 /// as the fallback. Always standard error, never standard output, which
 /// belongs to what a command prints (the status table).
+///
+/// Who has redirected standard error to read it there says so with
+/// `CLUSTERD_LOG=stderr`.
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let interactive = std::io::stderr().is_terminal();
 
     #[cfg(target_os = "linux")]
-    if !interactive {
+    if !interactive && std::env::var_os("CLUSTERD_LOG").is_none_or(|to| to != "stderr") {
         if let Ok(journald_layer) = tracing_journald::layer() {
             tracing_subscriber::registry()
                 .with(filter)
@@ -845,6 +1507,11 @@ fn init_tracing() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
+                // Told to say that it could not write a line, it says so
+                // on the same standard error, in a way that ends the
+                // program if that fails too: a log on a full disk would
+                // take the agent down.
+                .log_internal_errors(false)
                 .with_ansi(interactive),
         )
         .init();
@@ -863,6 +1530,7 @@ mod tests {
             head: None,
             cert_days: None,
             // Tests must not install anything on the machine they run on.
+            no_jobs: false,
             no_service: true,
         }
     }
@@ -874,6 +1542,7 @@ mod tests {
             listen: None,
             head: Some("head.local:7700".to_string()),
             cert_days: None,
+            no_jobs: false,
             no_service: true,
         }
     }
@@ -1129,7 +1798,24 @@ mod tests {
             running_jobs: 0,
             agent_version: "0.1.0".to_string(),
             cert_days_left: 89,
+            platform: "linux-aarch64".to_string(),
+            build: Some([4; 32]),
+            upgrade: None,
+            problem: None,
         }
+    }
+
+    #[test]
+    fn what_is_the_matter_with_a_machine_is_said_under_the_table() {
+        let mut pi = status("pi", true);
+        assert!(!render_status(&[pi.clone()], false).contains("could not"));
+        pi.problem = Some("could not start the last jobs it was given: its disk is full".into());
+        let text = render_status(&[pi, status("nuc", true)], false);
+        assert_eq!(
+            text.lines().last(),
+            Some("pi could not start the last jobs it was given: its disk is full"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1235,7 +1921,9 @@ mod tests {
             .unwrap();
         assert_eq!(revocation::read(&list).unwrap().len(), 1);
 
-        cmd_node_unrevoke(head.path(), &node_id.to_string()).unwrap();
+        cmd_node_unrevoke(head.path(), &node_id.to_string())
+            .await
+            .unwrap();
         assert!(revocation::read(&list).unwrap().is_empty());
     }
 
@@ -1266,14 +1954,344 @@ mod tests {
         let id = Uuid::now_v7().to_string();
         let err = cmd_node_revoke(worker.path(), &id, None).await.unwrap_err();
         assert!(err.to_string().contains("is a worker"), "{err}");
-        assert!(cmd_node_unrevoke(worker.path(), &id).is_err());
+        assert!(cmd_node_unrevoke(worker.path(), &id).await.is_err());
 
         assert!(!config::revoked_path(head.path()).exists());
         assert!(!config::revoked_path(worker.path()).exists());
     }
 
     #[test]
-    fn unrevoke_finds_a_node_by_the_name_it_was_revoked_under() {
+    fn a_standby_says_whether_it_is_in_touch_and_what_it_takes_to_take_over() {
+        let head = |name: &str, active, eligible| ipc::HeadStatus {
+            node_id: Uuid::now_v7(),
+            name: name.to_string(),
+            addrs: vec!["10.0.0.1:17700".to_string()],
+            active,
+            eligible,
+            connected: false,
+            this_one: !active,
+        };
+        let seen = |heard_ms_ago, eligible, members| {
+            let text = render_standby(&ipc::HeadsStatus {
+                term: 3,
+                heads: vec![head("head-1", true, false), head("head-2", false, eligible)],
+                members,
+                majority: (2 + members) / 2 + 1,
+                heard_ms_ago,
+                ..ipc::HeadsStatus::default()
+            });
+            assert!(text.starts_with("head-2 is the standby head"), "{text}");
+            text
+        };
+        let text = seen(Some(800), true, 1);
+        assert!(text.contains("last heard from 0.8 s ago."), "{text}");
+        assert!(
+            text.contains(
+                "It is in step with it, and takes over if it is lost, with 2 of the 3 machines \
+                 agreeing."
+            ),
+            "{text}"
+        );
+        // Regression test: it said that it was in step for as long as it was
+        // out of touch, when the head in charge had long let go of it.
+        for heard in [Some(311_000), None] {
+            let text = seen(heard, true, 1);
+            assert!(
+                text.contains("It was in step with it when it last heard from it, and takes"),
+                "{text}"
+            );
+        }
+        // Regression test: "with 2 of the 2 machines agreeing", of which one
+        // was the lost head.
+        let text = seen(Some(0), true, 0);
+        assert!(text.contains("does not take over by itself"), "{text}");
+        assert!(!text.contains("agreeing"), "{text}");
+        let text = seen(Some(0), false, 1);
+        assert!(text.contains("is not in step with it yet"), "{text}");
+    }
+
+    #[test]
+    fn a_standby_that_is_gone_can_be_shut_out_by_its_name() {
+        // Regression test: once this head had started again, it was in no
+        // list that `node revoke` looked in, and only its id would do.
+        let head = |name: &str, node_id, this_one| ipc::HeadStatus {
+            node_id,
+            name: name.to_string(),
+            addrs: Vec::new(),
+            active: this_one,
+            eligible: this_one,
+            connected: this_one,
+            this_one,
+        };
+        let (own, gone) = (Uuid::now_v7(), Uuid::now_v7());
+        let this = NodeStatus {
+            node_id: own,
+            ..status("head-1", true)
+        };
+        let heads = ipc::HeadsStatus {
+            in_charge: true,
+            heads: vec![head("head-1", own, true), head("head-2", gone, false)],
+            ..ipc::HeadsStatus::default()
+        };
+        let known = known_nodes((vec![this, status("w-1", false)], Some(heads)));
+        let listed: Vec<(&str, &str)> = known
+            .iter()
+            .map(|known| (known.name.as_str(), known.state))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("head-1", "up"),
+                ("w-1", "down"),
+                ("head-2", "the standby head, not connected")
+            ]
+        );
+        assert_eq!(known[2].node_id, gone);
+    }
+
+    #[test]
+    fn a_head_whose_disk_is_of_no_use_says_why() {
+        let head = |name: &str, active| ipc::HeadStatus {
+            node_id: Uuid::now_v7(),
+            name: name.to_string(),
+            addrs: Vec::new(),
+            active,
+            eligible: true,
+            connected: true,
+            this_one: active,
+        };
+        let mut heads = ipc::HeadsStatus {
+            term: 3,
+            in_charge: true,
+            heads: vec![head("head-1", true), head("head-2", false)],
+            ..ipc::HeadsStatus::default()
+        };
+        let well = render_heads(&heads, &[]);
+        assert!(well.starts_with("Heads: head-1 is in charge (term 3).\n"));
+        assert!(!well.contains("disk"), "{well}");
+        // It may take over before it has all that jobs printed and left; and
+        // when it has, the head before has some that it has not.
+        assert!(!well.contains("on their way"), "{well}");
+        heads.standby_bytes_left = 3 << 20;
+        heads.files_to_come = 2;
+        let behind = render_heads(&heads, &[]);
+        assert!(
+            behind.contains(
+                "head-2 is the standby, in step: it takes over if this head is lost. 3.0MB of \
+                 what jobs printed and left are on their way to it still.\n       It was in \
+                 charge before, and some of what jobs printed and left is only there: 2 file(s) \
+                 are on their way here.\n"
+            ),
+            "{behind}"
+        );
+        (heads.standby_bytes_left, heads.files_to_come) = (0, 0);
+        // A standby that cannot keep its copy says so on both.
+        heads.heads[1].eligible = false;
+        heads.copy_trouble = "writing heads.toml: No space left on device".to_string();
+        let no_standby = render_heads(&heads, &[]);
+        assert!(
+            no_standby.contains(
+                "head-2 is the standby, and cannot keep its copy: writing heads.toml: No space \
+                 left on device. Until it can, it may not take over.\n"
+            ),
+            "{no_standby}"
+        );
+        heads.heads[0].this_one = false;
+        heads.heads[1].this_one = true;
+        let there = render_standby(&heads);
+        assert!(
+            there.contains(
+                "It is not in step with it yet, and would not take over. It cannot keep its \
+                 copy: writing heads.toml: No space left on device.\n"
+            ),
+            "{there}"
+        );
+        heads.heads[1].eligible = true;
+        heads.copy_trouble.clear();
+        // And one that is to take over, and cannot write that down.
+        (heads.members, heads.majority) = (2, 3);
+        assert!(!render_standby(&heads).contains("cannot"));
+        heads.takeover_trouble = "writing heads.toml: No space left on device".to_string();
+        let there = render_standby(&heads);
+        assert!(
+            there.contains(
+                "takes over if it is lost, with 3 of the 4 machines agreeing. It cannot now: \
+                 writing heads.toml: No space left on device.\n"
+            ),
+            "{there}"
+        );
+        // Nor is one a standby that was in charge itself, and does not know
+        // whether it still is.
+        assert!(!heads.stands_again());
+        heads.in_charge = false;
+        heads.heads[0].this_one = true;
+        heads.heads[1].this_one = false;
+        heads.takeover_trouble = "none of the other machines agrees yet".to_string();
+        assert_eq!(
+            render_standby(&heads),
+            "head-1 was in charge of this cluster (term 3), and cannot tell whether the other \
+             head has taken over since: it is asking the other machines for their votes.\nIt is \
+             in charge again for certain once 3 of the 4 machines agree, or the other head is \
+             back and has not taken over. Until now: none of the other machines agrees yet.\n"
+        );
+        heads.takeover_trouble.clear();
+        assert!(render_standby(&heads).ends_with("has not taken over.\n"));
+        heads.in_charge = true;
+        assert!(!heads.stands_again());
+
+        heads.disk_trouble = "refuses what is to be recorded".to_string();
+        let unwell = render_heads(&heads, &[]);
+        assert!(
+            unwell.starts_with(
+                "Heads: head-1 is in charge (term 3).\n       Its disk refuses what is to be \
+                 recorded: it answers no other machine for now, so that the standby takes over.\n"
+            ),
+            "{unwell}"
+        );
+    }
+
+    #[test]
+    fn a_worker_without_room_for_its_vote_is_named_before_it_is_needed() {
+        let standby = Uuid::now_v7();
+        let head = |name: &str, node_id, active| ipc::HeadStatus {
+            node_id,
+            name: name.to_string(),
+            addrs: Vec::new(),
+            active,
+            eligible: true,
+            connected: true,
+            this_one: active,
+        };
+        let heads = ipc::HeadsStatus {
+            in_charge: true,
+            heads: vec![
+                head("head-1", Uuid::now_v7(), true),
+                head("head-2", standby, false),
+            ],
+            members: 3,
+            members_up: 2,
+            majority: 3,
+            ..ipc::HeadsStatus::default()
+        };
+        let machine = |name: &str, up, disk_free_bytes| NodeStatus {
+            node_id: if name == "head-2" {
+                standby
+            } else {
+                Uuid::now_v7()
+            },
+            disk_free_bytes,
+            ..status(name, up)
+        };
+        let needs = |machines: &[NodeStatus]| {
+            let text = render_heads(&heads, machines);
+            let line = text.lines().last().unwrap().trim_start().to_string();
+            assert!(text.ends_with('\n'), "{text}");
+            line
+        };
+        // The standby says itself what is wrong with it, and of a machine
+        // that is away the last figure says nothing.
+        let mut machines = vec![
+            machine("head-2", true, 0),
+            machine("w-1", true, 1 << 20),
+            machine("w-2", true, 1 << 30),
+            machine("w-3", false, 0),
+        ];
+        let well = "A takeover needs 3 of the 5 machines; 4 are connected to this head.";
+        assert_eq!(needs(&machines), well);
+        machines[1].disk_free_bytes = 4096;
+        assert_eq!(
+            needs(&machines),
+            format!("{well} The disk of w-1 is full: it may be unable to vote.")
+        );
+    }
+
+    #[test]
+    fn whoever_shuts_a_machine_out_is_told_what_the_other_head_would_do() {
+        let said = |changed, lasts| render_lasts(changed, lasts);
+        for changed in [Changed::ShutOut, Changed::LetIn] {
+            assert_eq!(
+                said(changed, Ok(true)),
+                "It stays that way if the other head takes over."
+            );
+        }
+        assert_eq!(
+            said(Changed::ShutOut, Ok(false)),
+            "The other head does not know yet: if it took over now, it would let the machine in. \
+             Run this again to see whether it knows by then."
+        );
+        assert!(said(Changed::LetIn, Ok(false)).contains("it would still refuse the machine. "));
+        // It is that head itself: what it knows is no help.
+        assert!(said(Changed::HeadShutOut, Ok(true)).starts_with("It cannot take over any more; "));
+        let not_yet = said(Changed::HeadShutOut, Ok(false));
+        assert!(not_yet.starts_with("It might take over still, if it runs: "));
+        for changed in [Changed::ShutOut, Changed::HeadShutOut, Changed::LetIn] {
+            let gone = clusterd_core::error::Error::AgentGone;
+            let said = said(changed, Err(gone));
+            assert!(said.contains("could not be found out ("), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_is_shut_out_where_another_head_may_be_in_charge() {
+        // Regression test: with its agent stopped, a head took down who was
+        // shut out, said that it had been done, and had the list replaced by
+        // the other head's as soon as it was back.
+        let head = tempfile::tempdir().unwrap();
+        cmd_init(head.path(), head_args()).unwrap();
+        let own = tls::load_node_identity(head.path()).unwrap().node_id;
+        let entry = |node_id, name: &str, addrs| clusterd_core::heads::HeadEntry {
+            node_id,
+            name: name.to_string(),
+            addrs,
+            eligible: true,
+        };
+        let state = |heads| HeadState {
+            term: 1,
+            list: Some(clusterd_core::heads::HeadList {
+                term: 1,
+                version: 4,
+                active: own,
+                heads,
+                members: Vec::new(),
+            }),
+            ..HeadState::default()
+        };
+        let this = entry(own, "head-1", Vec::new());
+        let addrs = vec!["head-2.lan:7700".to_string()];
+        let other = entry(Uuid::now_v7(), "head-2", addrs);
+        state(vec![this.clone(), other]).save(head.path()).unwrap();
+
+        let list = config::revoked_path(head.path());
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        revocation::revoke(&list, a, "worker-1 (revoked 2026-12-18)").unwrap();
+        for refused in [
+            cmd_node_revoke(head.path(), &b.to_string(), None).await,
+            cmd_node_unrevoke(head.path(), "worker-1").await,
+        ] {
+            let why = refused.unwrap_err().to_string();
+            assert!(
+                why.contains("does not answer")
+                    && why.contains("head-2 (head-2.lan:7700) may be in charge"),
+                "{why}"
+            );
+        }
+        let entries = revocation::read(&list).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].node_id, a);
+
+        // The other one is off the list by now: there is none but this.
+        state(vec![this]).save(head.path()).unwrap();
+        cmd_node_unrevoke(head.path(), "worker-1").await.unwrap();
+        cmd_node_revoke(head.path(), &b.to_string(), None)
+            .await
+            .unwrap();
+        let entries = revocation::read(&list).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].node_id, b);
+    }
+
+    #[tokio::test]
+    async fn unrevoke_finds_a_node_by_the_name_it_was_revoked_under() {
         let head = tempfile::tempdir().unwrap();
         cmd_init(head.path(), head_args()).unwrap();
         let list = config::revoked_path(head.path());
@@ -1282,12 +2300,12 @@ mod tests {
         revocation::revoke(&list, b, "worker-12 (revoked 2026-12-18): retired").unwrap();
 
         // Not a prefix match: worker-1 is not worker-12.
-        cmd_node_unrevoke(head.path(), "worker-1").unwrap();
+        cmd_node_unrevoke(head.path(), "worker-1").await.unwrap();
         let left = revocation::read(&list).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].node_id, b);
 
-        assert!(cmd_node_unrevoke(head.path(), "worker-1").is_err());
+        assert!(cmd_node_unrevoke(head.path(), "worker-1").await.is_err());
     }
 
     #[test]
@@ -1300,6 +2318,7 @@ mod tests {
             listen: None,
             head: None,
             cert_days: None,
+            no_jobs: false,
             no_service: true,
         };
         cmd_init(&data_dir, args).unwrap();
@@ -1356,6 +2375,189 @@ mod tests {
             help.contains("join") && !help.contains("internal"),
             "{help}"
         );
+    }
+
+    #[test]
+    fn run_takes_a_command_and_everything_after_it_belongs_to_the_command() {
+        let parse = |args: &[&str]| {
+            let all = [&["clusterd", "run"], args].concat();
+            match Cli::try_parse_from(all).map(|cli| cli.command) {
+                Ok(Command::Run(args)) => Ok(args),
+                Ok(_) => panic!("expected run"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+
+        // Nothing but a command: one processor, the default memory.
+        let plain = parse(&["./sim"]).unwrap();
+        assert_eq!(plain.command, ["./sim"]);
+        assert_eq!(plain.cpus, 1);
+        assert!(plain.mem.is_none() && plain.on.is_none() && plain.dir.is_none());
+        assert!(!plain.follow && plain.env.is_empty());
+        assert!(plain.copy.is_empty() && !plain.collect && plain.array.is_none());
+        assert_eq!((plain.time_limit, plain.retry), (None, 0));
+
+        // Options of the command are the command's, with or without `--`.
+        let with_dashes = parse(&["--", "./sim", "--seed", "3", "-f"]).unwrap();
+        assert_eq!(with_dashes.command, ["./sim", "--seed", "3", "-f"]);
+        assert!(!with_dashes.follow);
+        let without = parse(&["./sim", "--seed", "3", "--cpus", "9"]).unwrap();
+        assert_eq!(without.command, ["./sim", "--seed", "3", "--cpus", "9"]);
+        assert_eq!(
+            without.cpus, 1,
+            "an option after the command is not clusterd's"
+        );
+
+        let full = parse(&[
+            "--cpus", "4", "--mem", "8G", "--on", "pi", "--dir", "/data", "-e", "A=1", "--env",
+            "B=2", "-f", "--", "python3", "train.py",
+        ])
+        .unwrap();
+        assert_eq!(full.cpus, 4);
+        assert_eq!(full.mem, Some(8 << 30));
+        assert_eq!(full.on.as_deref(), Some("pi"));
+        assert_eq!(full.dir.as_deref(), Some(Path::new("/data")));
+        assert_eq!(full.env, ["A=1", "B=2"]);
+        assert!(full.follow);
+        assert_eq!(full.command, ["python3", "train.py"]);
+
+        // Files to send, each named by an option of its own, so that
+        // what follows them is still the command.
+        let with_files = parse(&[
+            "--copy",
+            "sim.py",
+            "--copy",
+            "data/.",
+            "--time-limit",
+            "2h",
+            "--retry",
+            "3",
+            "--array",
+            "1-20",
+            "python3",
+            "sim.py",
+            "{}",
+        ])
+        .unwrap();
+        assert_eq!(with_files.copy, ["sim.py", "data/."]);
+        assert_eq!(with_files.time_limit, Some(7200));
+        assert_eq!(with_files.retry, 3);
+        assert_eq!(with_files.array, Some((1, 20)));
+        assert_eq!(with_files.command, ["python3", "sim.py", "{}"]);
+        assert!(parse(&["--collect", "./sim"]).unwrap().collect);
+
+        // A service, moved sooner than by default.
+        let feeder = parse(&["--service", "--move-after", "15s", "./feeder"]).unwrap();
+        assert!(feeder.service);
+        assert_eq!(feeder.move_after, Some(15));
+        // It keeps running: no time limit, and no number of runs.
+        assert!(parse(&["--service", "--time-limit", "1h", "./feeder"]).is_err());
+        assert!(parse(&["--service", "--retry", "2", "./feeder"]).is_err());
+        assert!(parse(&["--move-after", "soon", "./feeder"])
+            .unwrap_err()
+            .contains("not a length of time"));
+
+        // A job has one directory: the one it is told, or one of its own.
+        assert!(parse(&["--dir", "/data", "--copy", "x", "./sim"]).is_err());
+        assert!(parse(&["--dir", "/data", "--collect", "./sim"]).is_err());
+        // Many jobs cannot all be followed.
+        assert!(parse(&["--array", "1-3", "--follow", "./sim"]).is_err());
+        assert!(parse(&["--time-limit", "90", "./sim"])
+            .unwrap_err()
+            .contains("no unit"));
+        assert!(parse(&["--array", "5", "./sim"]).is_err());
+
+        // No command, a size without a unit, an option clusterd does not
+        // have before the command: refused, with the reason.
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--cpus", "2"]).is_err());
+        assert!(parse(&["--mem", "4", "./sim"])
+            .unwrap_err()
+            .contains("no unit"));
+        assert!(parse(&["--seed", "3", "./sim"]).is_err());
+    }
+
+    #[test]
+    fn the_other_job_commands_take_job_numbers() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            parse(&["clusterd", "jobs"]),
+            Ok(Command::Jobs {
+                job: None,
+                all: false
+            })
+        ));
+        assert!(matches!(
+            parse(&["clusterd", "jobs", "12"]),
+            Ok(Command::Jobs { job: Some(12), .. })
+        ));
+        assert!(matches!(
+            parse(&["clusterd", "jobs", "--all"]),
+            Ok(Command::Jobs { all: true, .. })
+        ));
+        assert!(matches!(
+            parse(&["clusterd", "logs", "-f", "12"]),
+            Ok(Command::Logs {
+                job: 12,
+                follow: true,
+                previous: false
+            })
+        ));
+        match parse(&["clusterd", "cancel", "3", "12-21"]) {
+            Ok(Command::Cancel { jobs }) => assert_eq!(jobs, ["3", "12-21"]),
+            _ => panic!("expected cancel"),
+        }
+        assert!(parse(&["clusterd", "cancel"]).is_err());
+        assert!(matches!(
+            parse(&["clusterd", "logs", "--previous", "12"]),
+            Ok(Command::Logs {
+                job: 12,
+                previous: true,
+                follow: false
+            })
+        ));
+        assert!(parse(&["clusterd", "logs", "--previous", "--follow", "12"]).is_err());
+        match parse(&["clusterd", "wait"]) {
+            Ok(Command::Wait { jobs }) => assert!(jobs.is_empty(), "every job"),
+            _ => panic!("expected wait"),
+        }
+        match parse(&["clusterd", "wait", "12-21", "30"]) {
+            Ok(Command::Wait { jobs }) => assert_eq!(jobs, ["12-21", "30"]),
+            _ => panic!("expected wait"),
+        }
+        match parse(&["clusterd", "fetch", "12", "--to", "results"]) {
+            Ok(Command::Fetch { jobs, to }) => {
+                assert_eq!(jobs, ["12"]);
+                assert_eq!(to.as_deref(), Some(Path::new("results")));
+            }
+            _ => panic!("expected fetch"),
+        }
+        assert!(parse(&["clusterd", "fetch"]).is_err());
+        assert!(parse(&["clusterd", "logs"]).is_err());
+        assert!(parse(&["clusterd", "logs", "twelve"]).is_err());
+
+        // What an agent starts for a job is there, and not advertised.
+        assert!(matches!(
+            parse(&["clusterd", "internal", "job-run", "/some/dir"]),
+            Ok(Command::Internal {
+                command: InternalCommand::JobRun { .. }
+            })
+        ));
+        assert!(matches!(
+            parse(&["clusterd", "internal", "job-probe"]),
+            Ok(Command::Internal {
+                command: InternalCommand::JobProbe
+            })
+        ));
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        for command in ["run", "jobs", "logs", "wait", "fetch", "cancel"] {
+            assert!(
+                help.contains(&format!("\n  {command} ")),
+                "{command}:\n{help}"
+            );
+        }
+        assert!(help.contains("clusterd run -- COMMAND"), "{help}");
     }
 
     #[test]

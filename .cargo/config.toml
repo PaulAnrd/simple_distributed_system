@@ -1,0 +1,7 @@
+# How SQLite, which keeps the record of jobs, waits for the disk on Linux: with
+# fdatasync, which it takes for one that works only if it is told so. With
+# fsync each commit waits for the filesystem's journal as well, and on a disk
+# that something else keeps busy that is a matter of seconds. (A build without
+# this works, and is slower there.)
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"

@@ -34,6 +34,36 @@ message Envelope {
     CertRenewRequest cert_renew_request = 5;
     CertRenewed cert_renewed = 6;
     CertRenewRefused cert_renew_refused = 7;
+    JobAssign job_assign = 8;
+    JobCancel job_cancel = 9;
+    JobStarted job_started = 10;
+    JobOutput job_output = 11;
+    JobOutputAck job_output_ack = 12;
+    JobResult job_result = 13;
+    JobResultAck job_result_ack = 14;
+    JobInput job_input = 15;
+    JobInputAck job_input_ack = 16;
+    JobFiles job_files = 17;
+    JobFilesAck job_files_ack = 18;
+    HeadList head_list = 19;
+    HeadListAck head_list_ack = 20;
+    VoteRequest vote_request = 21;
+    Vote vote = 22;
+    ReplicaRow replica_row = 23;
+    ReplicaSpec replica_spec = 24;
+    ReplicaForget replica_forget = 25;
+    ReplicaSnapshot replica_snapshot = 26;
+    ReplicaHeads replica_heads = 27;
+    ReplicaFile replica_file = 28;
+    ReplicaFileAck replica_file_ack = 29;
+    ReplicaHave replica_have = 30;
+    ReplicaAck replica_ack = 31;
+    ReplicaRevoked replica_revoked = 32;
+    UpgradeOffer upgrade_offer = 33;
+    UpgradePiece upgrade_piece = 34;
+    UpgradeAck upgrade_ack = 35;
+    UpgradeDone upgrade_done = 36;
+    ReplicaTrouble replica_trouble = 37;
   }
 }
 
@@ -56,6 +86,29 @@ message Hello {
   // head that does not know the field treats the trial as a real
   // connection, which the worker then closes.
   bool probe = 4;
+  // True if this worker runs jobs: the head gives jobs only to workers
+  // that say so. Added with the job messages, with no change of version:
+  // a worker from before them does not set it and is given none, and a
+  // head from before them never sends any.
+  bool accepts_jobs = 5;
+
+  // Added with standby heads, with no change of version; all 0 or empty in
+  // a cluster that has one head. See doc/protocol.md, "Heads".
+  //
+  // The highest term the sender has seen; at most 2^62. A head in charge
+  // that has seen a lower one steps down if the sender is a head, which
+  // names no term that it stands for election in before it has won. A
+  // worker's word is not enough for that: see doc/protocol.md, "Heads".
+  uint64 term = 6;
+  // The head the sender takes to be in charge (16 bytes), if it knows one.
+  bytes active_head = 7;
+  // True if the sender has not heard from that head for longer than its
+  // heartbeat timeout, and is looking for the head that is to take over.
+  bool lost_active = 8;
+  // The heads the sender would vote for if that head is lost: the one in
+  // charge and those its head list says are in step with it. 16 bytes
+  // each, at most 8.
+  repeated bytes voteable = 9;
 }
 
 // Head to worker, reply to Hello. If `accepted` is false the head closes
@@ -65,6 +118,13 @@ message HelloAck {
   bool accepted = 2;
   // For a human reading logs: at most 256 bytes, no control characters.
   optional string reason = 3;
+  // To a worker that said it had seen a later term than this head's, when
+  // it is accepted all the same: the term it said. This head is certain
+  // that no head is in charge in a later term than its own, so what the
+  // worker has of one means nothing — it is left from a vote that nobody
+  // won, or a mistake — and the worker is to go back to the list it was
+  // sent just before. 0: nothing of the kind.
+  uint64 forget_term = 4;
 }
 
 // Worker to head, on a timer.
@@ -77,13 +137,26 @@ message Heartbeat {
   // At most mem_total_bytes.
   uint64 mem_free_bytes = 4;
   uint64 disk_free_bytes = 5;
-  // Job identifiers, 16 bytes each; at most 1024.
+  // The jobs this worker holds, 16 bytes each; at most 1024. A job is held
+  // from the moment its JobAssign is received until the head has
+  // acknowledged its JobResult — so the list includes jobs that have
+  // ended and whose result the head does not have yet. The head compares
+  // it with its own account: see doc/protocol.md, "Jobs".
   repeated bytes running_jobs = 6;
   // 1 to 32 printable ASCII characters, no spaces.
   string agent_version = 7;
   // The sender's wall clock when it sampled, in milliseconds since the Unix
   // epoch. Not used for the timeout.
   uint64 timestamp_unix_ms = 8;
+  // The kind of machine, as "linux-aarch64": its operating system and its
+  // processor, in the words of Rust's std::env::consts. At most 32
+  // printable ASCII characters, no spaces; empty from versions before
+  // `clusterd upgrade`.
+  string platform = 9;
+  // The SHA-256 of the executable the agent runs: 32 bytes, or none until
+  // the agent has worked it out, a moment after it starts (and from
+  // versions before `clusterd upgrade`).
+  bytes build = 10;
 }
 
 // Head to worker, reply to every Heartbeat. Its arrival is the
@@ -107,4 +180,476 @@ message CertRenewed {
 message CertRenewRefused {
   // As HelloAck.reason.
   string reason = 1;
+}
+
+// ---------------------------------------------------------------------
+// Jobs. The exchange, for one job:
+//
+//   head                              worker
+//    | -- JobAssign -----------------> |   records it
+//    | <--------------- JobInputAck -- |   if files come with the job: says
+//    | -- JobInput ------------------> |   how much it has, is sent what
+//    |            ...                  |   follows, until it has it all
+//    |                                 |   then starts the job
+//    | <---------------- JobStarted -- |
+//    | <----------------- JobOutput -- |   in pieces, each acknowledged
+//    | -- JobOutputAck --------------> |   with how much the head has
+//    | <------------------ JobFiles -- |   the files the job left, likewise
+//    | -- JobFilesAck ---------------> |
+//    | <----------------- JobResult -- |   after all of both is acknowledged
+//    | -- JobResultAck --------------> |   the worker forgets the job
+//
+// Everything but JobAssign may be repeated and is harmless when it is:
+// after a reconnection the worker says again whatever has not been
+// acknowledged. Three streams of bytes are carried this way — the files
+// sent with a job, what it prints, the files it leaves — and all three
+// by the same rule: the receiver says how much it has, and the sender
+// goes on from exactly there. A sender may have a few pieces on their way
+// at once (sixteen, half a megabyte), so that a transfer goes at the speed
+// of the connection and not at one piece per round trip. See
+// doc/protocol.md for the rules.
+// ---------------------------------------------------------------------
+
+// Head to worker: run this.
+message JobAssign {
+  // 16 bytes.
+  bytes job_id = 1;
+  // The command and its arguments: 1 to 1024 of them, the first not empty,
+  // none containing a NUL byte, at most 32 KiB in all. Run as it is, with
+  // no shell in between.
+  repeated string argv = 2;
+  // Added to the worker's own environment. At most 256, 16 KiB in all.
+  repeated EnvVar env = 3;
+  // The directory to run in: an absolute path, or "~" or "~/..." for a
+  // path under the home directory of the account the worker runs as. At
+  // most 4096 bytes, no NUL byte.
+  string cwd = 4;
+  // If `cwd` does not exist on the worker: true, the job fails; false, it
+  // runs in the home directory instead.
+  bool cwd_required = 5;
+  // Logical CPUs the job was promised; at least 1.
+  uint32 cpus = 6;
+  // Memory the job was promised, in bytes; at least 16 MiB. A worker that
+  // can, enforces it as a limit.
+  uint64 mem_bytes = 7;
+  // How much of what the job writes is kept, in bytes: all of it up to
+  // here, and of more, the end, at least half as long as this. By the
+  // worker, and by the heads. At least 1.
+  uint64 max_output_bytes = 8;
+  // True: the job runs in a new directory of its own, `cwd` is not used,
+  // and the files it leaves there are sent back to the head (JobFiles).
+  bool collect = 9;
+  // The length of the archive of files that comes with the job (JobInput),
+  // which is unpacked into its directory before it starts; 0 for none, at
+  // most 1 GiB. Only with `collect`.
+  uint64 input_len = 10;
+  // The most that is sent back of the files the job leaves, as the length
+  // of their archive. Files beyond it stay on the worker, which says
+  // where. At least 1 with `collect`.
+  uint64 max_files_bytes = 11;
+  // The job is stopped if it runs longer than this, in seconds. 0: no
+  // limit.
+  uint64 time_limit_secs = 12;
+}
+
+message EnvVar {
+  // Not empty, no '=' and no NUL byte.
+  string name = 1;
+  // No NUL byte.
+  string value = 2;
+}
+
+// Head to worker: stop this job if it is running. The worker still
+// answers with a JobResult, as for any job it holds.
+message JobCancel {
+  bytes job_id = 1;
+}
+
+// Worker to head: the job's command is running.
+message JobStarted {
+  bytes job_id = 1;
+  // The directory it runs in, for a human: at most 4096 bytes, no control
+  // characters.
+  string cwd = 2;
+  // Whether the worker enforces the job's memory as a limit.
+  bool limits_enforced = 3;
+}
+
+// Worker to head: a piece of what the job wrote to its standard output
+// and standard error, which are one stream.
+message JobOutput {
+  bytes job_id = 1;
+  // Where `data` starts in the job's output, counted from the first byte
+  // the job wrote.
+  uint64 offset = 2;
+  // 1 byte to 32 KiB.
+  bytes data = 3;
+  // The worker no longer has what the job wrote before `offset`. A head
+  // that has not got that far does without it, and goes on from `offset`;
+  // what it had is then of no more use, and goes.
+  bool no_earlier = 4;
+}
+
+// Head to worker: the head has the job's output up to `offset`, and the
+// worker goes on from there — whether that is further than what it sent
+// (the usual case) or not as far (the head lost some).
+message JobOutputAck {
+  bytes job_id = 1;
+  uint64 offset = 2;
+}
+
+// Worker to head: the job is over. Sent once the head has acknowledged
+// all of the job's output.
+message JobResult {
+  bytes job_id = 1;
+  oneof outcome {
+    // The command ran and exited with this code, 0 to 255.
+    uint32 exit_code = 2;
+    // The command ran and was killed by this signal, 1 to 64.
+    uint32 signal = 3;
+    // There is no exit status, and this is why: the command could not be
+    // started, or what became of it is not known. At most 1024 bytes, no
+    // control characters.
+    string failure = 4;
+  }
+  // How much the job wrote in all: the head must have it up to there.
+  uint64 output_len = 5;
+  // Not all of it is kept: the job wrote more than max_output_bytes, and
+  // the beginning has gone; or some of it could not be written to disk.
+  bool output_truncated = 6;
+  // The job ended because a JobCancel asked for it.
+  bool cancelled = 7;
+  // Something in the job was killed for exceeding the memory limit.
+  bool out_of_memory = 8;
+  // The most memory the job had in use at once, in bytes, if known.
+  optional uint64 peak_mem_bytes = 9;
+  // Processor time the job used, in milliseconds, if known.
+  optional uint64 cpu_time_ms = 10;
+  // How long the command ran, in milliseconds.
+  uint64 wall_time_ms = 11;
+  // The length of the archive of files the job left (JobFiles), which
+  // the head must have in full; 0 if it left none or was not asked to
+  // have them collected.
+  uint64 files_len = 12;
+  // Something to know about those files, for a human: that they were too
+  // large to send and where they were kept, or that some were left out.
+  // At most 1024 bytes, no control characters.
+  optional string files_note = 13;
+  // The job was stopped for running longer than its time limit.
+  bool timed_out = 14;
+  // The job did not end by itself: its supervisor was gone, with the
+  // machine or without, or the machine had run out of memory and its kernel
+  // killed the job for what others had used. `failure` says which.
+  bool lost = 15;
+  // The command was certainly never started, and not for a reason of the
+  // job's own: the machine could not take it (a full disk, say; `failure`
+  // says why). The head gives it out again, elsewhere if it can, and gives
+  // this machine nothing for a while. A head from before this field
+  // records the job as failed.
+  bool refused = 16;
+}
+
+// Head to worker: the result is recorded. The worker forgets the job.
+message JobResultAck {
+  bytes job_id = 1;
+}
+
+// Head to worker: a piece of the archive of files that comes with a job,
+// in answer to a JobInputAck.
+message JobInput {
+  bytes job_id = 1;
+  // Where `data` starts in the archive.
+  uint64 offset = 2;
+  // 1 byte to 32 KiB.
+  bytes data = 3;
+}
+
+// Worker to head: the worker has the job's input up to `offset`, and
+// wants what follows. Sent when the job arrives, after each piece, and
+// again after a reconnection.
+message JobInputAck {
+  bytes job_id = 1;
+  uint64 offset = 2;
+}
+
+// Worker to head: a piece of the archive of files the job left, once the
+// job has ended. As JobOutput.
+message JobFiles {
+  bytes job_id = 1;
+  uint64 offset = 2;
+  // 1 byte to 32 KiB.
+  bytes data = 3;
+}
+
+// Head to worker: the head has the job's files up to `offset`. As
+// JobOutputAck.
+message JobFilesAck {
+  bytes job_id = 1;
+  uint64 offset = 2;
+}
+
+// ---------------------------------------------------------------------
+// Heads. A cluster may have a standby head besides the one in charge (the
+// active head). The standby holds a copy of everything the active head
+// knows, and takes over if the active head is lost — when a majority of
+// the cluster's machines agree that it is. See doc/protocol.md, "Heads".
+//
+// Who is in charge is counted in terms: 1, 2, 3... A head takes over by
+// winning an election for a new term, and every node keeps the highest
+// term it has seen on disk. A head that learns from another of a term
+// higher than its own is no longer in charge.
+// ---------------------------------------------------------------------
+
+// Active head to every node, after HelloAck and whenever it changes: the
+// heads of the cluster and the machines that count when one takes over.
+// A node keeps the latest it has been sent on disk and answers HeadListAck.
+//
+// To a standby it is a question as well: does it still follow this head?
+// It is asked when it connects, and whenever another machine says that it
+// has seen a later term. The question goes past whatever of the copy is
+// still on its way.
+message HeadList {
+  // The term of the head that sent it, which is the one in charge.
+  uint64 term = 1;
+  // Counts the lists of one term: 1, 2, 3...
+  uint64 version = 2;
+  // The head in charge, 16 bytes: one of `heads`.
+  bytes active = 3;
+  // Every head of the cluster, the active one included; at most 8.
+  repeated HeadEntry heads = 4;
+  // The workers that count, besides the heads, when a majority is needed:
+  // 16 bytes each, at most 2048.
+  repeated bytes members = 5;
+}
+
+message HeadEntry {
+  bytes node_id = 1;
+  // As Hello.node_name.
+  string name = 2;
+  // Where the head may be reached, as HOST:PORT; at most 8.
+  repeated string addrs = 3;
+  // Whether this head holds all that the active head has written down,
+  // and may therefore take over from it.
+  bool eligible = 4;
+}
+
+// Node to active head: it has the head list of this term and version on
+// disk. If it has seen a later term, and does not take the list, it names
+// that term, with version 0; if it cannot tell what it has on disk, because
+// that takes nothing, both are 0.
+message HeadListAck {
+  uint64 term = 1;
+  uint64 version = 2;
+}
+
+// A head that wants to take over, to a node that has said (in its Hello)
+// that it lost the head in charge: will it vote for the sender in `term`?
+message VoteRequest {
+  // At most 2^62.
+  uint64 term = 1;
+  // Only a question: would it? The node answers as it otherwise would and
+  // keeps nothing of it; no, if it has no room to write a vote down. A head
+  // asks this first, and asks for the votes only once a majority would give
+  // theirs: each vote that is not won leaves nodes in a term that the head
+  // in charge, once it is back, has to have them forget.
+  bool trial = 2;
+}
+
+// The answer to VoteRequest. A node grants at most one vote per term, and
+// has it on disk before it answers.
+message Vote {
+  uint64 term = 1;
+  bool granted = 2;
+  // Why not, for a human reading logs: as HelloAck.reason.
+  string reason = 3;
+  // As in the VoteRequest it answers.
+  bool trial = 4;
+}
+
+// Active head to standby head: a job as the active head has written it
+// down, all of it but its description (ReplicaSpec). `seq` numbers what
+// the active head sends the standby; the standby acknowledges with
+// ReplicaAck.
+message ReplicaRow {
+  uint64 seq = 1;
+  JobRow row = 2;
+}
+
+// A row of the active head's record of jobs. Times are milliseconds since
+// the Unix epoch; identifiers are 16 bytes, empty for none.
+message JobRow {
+  uint64 number = 1;
+  bytes id = 2;
+  string state = 3;
+  optional string pinned = 4;
+  bytes node_id = 5;
+  string node_name = 6;
+  uint64 submitted_ms = 7;
+  optional uint64 started_ms = 8;
+  optional uint64 finished_ms = 9;
+  bool cancel_requested = 10;
+  optional uint32 exit_code = 11;
+  optional uint32 signal = 12;
+  optional string reason = 13;
+  optional string cwd = 14;
+  optional bool limits_enforced = 15;
+  bool out_of_memory = 16;
+  bool output_truncated = 17;
+  uint64 output_bytes = 18;
+  optional uint64 peak_mem_bytes = 19;
+  optional uint64 cpu_time_ms = 20;
+  optional uint64 wall_time_ms = 21;
+  uint32 retries = 22;
+  uint32 attempt = 23;
+  uint64 files_bytes = 24;
+  optional string files_note = 25;
+  bool timed_out = 26;
+  optional string earlier = 27;
+  bool service = 28;
+  uint64 move_after_secs = 29;
+  bytes previous_id = 30;
+}
+
+// Active head to standby head: what the job numbered `number` is to run,
+// sent before its first row.
+message ReplicaSpec {
+  uint64 number = 1;
+  JobAssign job = 2;
+}
+
+// Active head to standby head: these jobs are forgotten.
+message ReplicaForget {
+  uint64 seq = 1;
+  repeated uint64 numbers = 2;
+}
+
+// Active head to standby head, around a copy of every row: at the start
+// (`end` false) and at the end. The standby then forgets any job the copy
+// did not hold.
+message ReplicaSnapshot {
+  uint64 seq = 1;
+  bool end = 2;
+  // The highest job number the active head has ever given.
+  uint64 last_number = 3;
+}
+
+// Active head to standby head: the head list, in its place among the
+// rest of what is sent.
+message ReplicaHeads {
+  uint64 seq = 1;
+  HeadList list = 2;
+}
+
+// Active head to standby head: a piece of one of the files the active head
+// keeps for a job. `kind`: 1, what the job wrote; 2, the archive of files
+// sent with it; 3, the archive of files it left. As JobOutput otherwise.
+// Standby head to active head: the same, of a file that this asked for with a
+// ReplicaFileAck.
+message ReplicaFile {
+  bytes job_id = 1;
+  uint32 kind = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  // As in JobOutput, and only for what the job wrote.
+  bool no_earlier = 5;
+}
+
+// Standby head to active head: it has the file up to `offset`, and wants
+// what follows. As JobOutputAck. Active head to standby head: the same, of a
+// file that the standby has more of, having been the active head before. It
+// is sent half a megabyte of it, or what there is, and asks again; if there is
+// nothing, it is told so with a ReplicaHave.
+message ReplicaFileAck {
+  bytes job_id = 1;
+  uint32 kind = 2;
+  uint64 offset = 3;
+}
+
+// Standby head to active head, once connected: the files it has and how
+// long each is, in as many messages as it takes; the last has `done`.
+message ReplicaHave {
+  repeated FileHave files = 1;
+  bool done = 2;
+}
+
+message FileHave {
+  bytes job_id = 1;
+  uint32 kind = 2;
+  uint64 len = 3;
+}
+
+// Standby head to active head: it has applied, and has on disk, everything
+// numbered up to `seq`.
+message ReplicaAck {
+  uint64 seq = 1;
+}
+
+// Standby head to active head, right after connecting: it cannot keep its
+// copy, as when its disk is full, and tries again after a while. For
+// `clusterd status`; the active head does nothing about it.
+message ReplicaTrouble {
+  // What is in the way: at most 256 bytes, no control characters.
+  string reason = 1;
+}
+
+// Active head to standby head: the list of machines shut out of the
+// cluster, as the file `revoked` holds it; at most 60000 bytes.
+message ReplicaRevoked {
+  uint64 seq = 1;
+  string text = 2;
+}
+
+// ---------------------------------------------------------------------
+// Upgrades. `clusterd upgrade`, run on the head in charge, replaces the
+// executable of one machine after another, the head's own last. For one
+// machine:
+//
+//   head                                 machine
+//    | -- UpgradeOffer ------------------> |  makes room for it
+//    | <-------------------- UpgradeAck -- |  has 0 bytes of it
+//    | -- UpgradePiece ... --------------> |  writes them down
+//    | <-------------------- UpgradeAck -- |  has n bytes, ...
+//    |                                     |  has it all: checks it, puts
+//    |                                     |  it in place of its own, and
+//    |                                     |  starts again from it; its
+//    |                                     |  jobs go on
+//    | <------------------- UpgradeDone -- |  whether it did, and why not
+//
+// That the machine took it shows in its heartbeats once it is back: they
+// carry the new build. An upgrade is of one connection: if the connection
+// ends first, the machine forgets what it had of it.
+
+// Head to machine: take this executable in place of your own.
+message UpgradeOffer {
+  // The version it is, as Heartbeat.agent_version.
+  string version = 1;
+  // 1 byte to 512 MiB.
+  uint64 size = 2;
+  // Its SHA-256: 32 bytes.
+  bytes sha256 = 3;
+}
+
+// Head to machine: a piece of the executable, in answer to an UpgradeAck.
+message UpgradePiece {
+  // Where `data` starts in the executable.
+  uint64 offset = 1;
+  // 1 byte to 32 KiB.
+  bytes data = 2;
+}
+
+// Machine to head: it has the executable up to `offset`, and wants what
+// follows. Sent when the offer arrives, and after each piece.
+message UpgradeAck {
+  uint64 offset = 1;
+}
+
+// Machine to head, once it has all of the executable: whether it put it
+// in place of its own and is starting again from it. If not, why: it
+// could not be written down, it is not what was offered, or it would not
+// run on this machine. A machine that did may be gone before this
+// arrives; its heartbeats say so once it is back.
+message UpgradeDone {
+  bool installed = 1;
+  // At most 256 bytes, for a human.
+  string reason = 2;
 }

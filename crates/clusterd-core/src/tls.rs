@@ -4,7 +4,7 @@
 //! peer's cert; there is no anonymous or server-only-auth mode.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::{self, PemObject};
@@ -63,12 +63,17 @@ pub struct Identity {
     /// When this certificate is valid. Loading does not check it: a node
     /// must be able to load an expired certificate in order to replace it.
     pub validity: Validity,
+    /// Whether it may be used to connect to a head; see
+    /// [`identity::CertInfo::client_auth`].
+    pub client_auth: bool,
 }
 
 /// Loads the certificate and key in `data_dir`, after finishing any
 /// replacement of them that was cut short (see
 /// [`identity::install_identity`]).
 pub fn load_node_identity(data_dir: &Path) -> Result<Identity, Error> {
+    let files = identity::identity_files(data_dir);
+    let _held = files.lock().unwrap_or_else(PoisonError::into_inner);
     identity::recover_pending_identity(data_dir)?;
     load_identity(
         &config::node_cert_path(data_dir),
@@ -92,6 +97,7 @@ pub fn load_identity(cert_path: &Path, key_path: &Path) -> Result<Identity, Erro
         key,
         node_id,
         validity: info.validity,
+        client_auth: info.client_auth,
     })
 }
 
@@ -108,6 +114,7 @@ pub fn identity_from_pem(pair: &identity::PemPair) -> Result<Identity, Error> {
             .node_id
             .ok_or_else(|| unusable(&"it carries no node id"))?,
         validity: info.validity,
+        client_auth: info.client_auth,
         cert_chain: vec![cert],
         key,
     })
@@ -125,6 +132,19 @@ pub fn ca_root_store_from_pem(ca_cert_pem: &str) -> Result<RootCertStore, Error>
 /// Loads the first certificate of a PEM file, in DER.
 pub fn load_cert(path: &Path) -> Result<CertificateDer<'static>, Error> {
     Ok(load_certs(path)?.swap_remove(0))
+}
+
+/// A short fingerprint of the CA certificate in `data_dir`, if there is
+/// one: what tells one cluster from another.
+pub fn ca_fingerprint(data_dir: &Path) -> Option<String> {
+    let der = load_cert(&config::ca_cert_path(data_dir)).ok()?;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
+    Some(
+        digest.as_ref()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 pub fn load_ca_root_store(ca_cert_path: &Path) -> Result<RootCertStore, Error> {
@@ -351,12 +371,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_head_certificate_cannot_join_as_a_worker() {
+    async fn one_head_may_connect_to_another() {
+        // As a standby head does to the head in charge. What it may do
+        // once connected is for the head to decide, which knows it for a
+        // head by its certificate.
         let cluster = Cluster::new();
         let server = server_config(cluster.identity("head", CertRole::Head), cluster.roots());
         let client = client_config(cluster.identity("head-2", CertRole::Head), cluster.roots());
-        let (server_accepted, _) = handshake(server.unwrap(), client.unwrap()).await;
-        assert!(!server_accepted);
+        assert_eq!(
+            handshake(server.unwrap(), client.unwrap()).await,
+            (true, true)
+        );
     }
 
     #[tokio::test]
